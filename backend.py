@@ -1030,6 +1030,8 @@ async def add_cors_headers(request: Request, call_next):
         # Handle preflight OPTIONS request
         if request.method == "OPTIONS":
             response = JSONResponse(content=None, status_code=200)
+            # Cache only the browser's CORS permission; actual requests still authenticate.
+            response.headers["Access-Control-Max-Age"] = "600"
             return _apply_common_response_headers(response, request_id)
 
         response = await call_next(request)
@@ -1249,7 +1251,7 @@ async def upsert_user(
     """
     Create or update a user. Returns user data with token.
     - If user exists (by discord_user_id or google_user_id), update their info
-    - If new user, create with 100 bonus credits
+    - If new user, create with 200 bonus credits
     - Handles account linking (adding google to existing discord account, etc.)
     """
     async with db_pool.connection() as aconn:
@@ -1311,7 +1313,7 @@ async def upsert_user(
                 await acur.execute(
                     """
                     INSERT INTO users (discord_user_id, google_user_id, email, username, display_name, avatar_url, credits, last_login_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, 100, NOW())
+                    VALUES (%s, %s, %s, %s, %s, %s, 200, NOW())
                     RETURNING id, credits
                     """,
                     (discord_user_id, google_user_id, email, username, display_name, avatar_url)
@@ -1326,7 +1328,7 @@ async def upsert_user(
                 await acur.execute(
                     """
                     INSERT INTO credit_transactions (user_id, amount, balance_after, transaction_type, description)
-                    VALUES (%s, 100, 100, 'signup_bonus', 'Welcome bonus - 100 free credits!')
+                    VALUES (%s, 200, 200, 'signup_bonus', 'Welcome bonus - 200 free credits!')
                     """,
                     (user_id,)
                 )
