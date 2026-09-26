@@ -163,7 +163,7 @@ PAYPAL_MODE = os.environ.get("PAYPAL_MODE", "sandbox")  # "sandbox" or "live"
 PAYPAL_API_BASE = "https://api-m.sandbox.paypal.com" if PAYPAL_MODE == "sandbox" else "https://api-m.paypal.com"
 
 DEFAULT_MODEL_ID = os.environ.get("DEFAULT_MODEL_ID", "novaMobianXL_v20")
-LORA_SUGGESTION_LIMIT = 5
+LORA_SUGGESTION_LIMIT = 3
 LORA_REREQUEST_COOLDOWN_DAYS = 7
 SUPPORTED_LORA_BASE_MODELS = {"Pony", "SD 1.5", "Illustrious", "Anima"}
 
