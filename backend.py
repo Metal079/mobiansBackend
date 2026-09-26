@@ -30,7 +30,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from PIL import Image
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from image_edit import (IMAGE_EDIT_MODEL_ID, IMAGE_EDIT_MODEL_IDS, ImageEditProvenance, editing_allowed, require_editing_user,
+                       model_settings as image_edit_model_settings, validate_request as validate_image_edit_request,
+                       assert_job_owner as assert_edit_job_owner, provenance as edit_provenance)
 from dotenv import load_dotenv
 from pywebpush import webpush, WebPushException
 import imagehash
@@ -202,6 +205,10 @@ def _generation_model_from_row(row: Tuple[Any, ...]) -> Dict[str, Any]:
         "is_default",
     ):
         model[key] = bool(model.get(key))
+    if model['model_id'] == IMAGE_EDIT_MODEL_ID:
+        # Capability flags must accompany the database row in every catalog.
+        capabilities = image_edit_model_settings(model['credit_cost'])
+        model = {**capabilities, **model}
     return model
 
 
@@ -224,6 +231,9 @@ async def get_generation_models(include_inactive: bool = False) -> List[Dict[str
                 )
                 rows = await acur.fetchall()
         models = [_generation_model_from_row(row) for row in rows]
+        if not include_inactive:
+            # Never expose the retired research models, even if a stale row is active.
+            models = [model for model in models if model['model_id'] not in IMAGE_EDIT_MODEL_IDS or model['model_id'] == IMAGE_EDIT_MODEL_ID]
         if not models:
             raise HTTPException(status_code=503, detail="No active generation models are configured.")
         return models
@@ -238,6 +248,17 @@ async def get_generation_models(include_inactive: bool = False) -> List[Dict[str
     except Exception as exc:
         logging.error(f"Failed to load generation model settings: {exc}")
         raise HTTPException(status_code=503, detail="Failed to load generation model settings.") from exc
+
+
+async def get_image_edit_model_settings(model_id: str = IMAGE_EDIT_MODEL_ID) -> Dict[str, Any]:
+    """The active database row controls availability and the priority price."""
+    if model_id != IMAGE_EDIT_MODEL_ID:
+        raise HTTPException(400, 'This editing model has been retired. Refresh the editor to use FLUX.2 klein 4B.')
+    settings = await get_generation_models()
+    setting = next((model for model in settings if model['model_id'] == model_id), None)
+    if not setting or not setting.get('is_active') or setting['credit_cost'] <= 0:
+        raise HTTPException(503, 'Editing model pricing is not configured. Apply the model pricing migrations.')
+    return image_edit_model_settings(priority_credit_cost=setting['credit_cost'], model_id=model_id)
 
 
 def get_default_generation_model_id(model_settings: Optional[List[Dict[str, Any]]] = None) -> str:
@@ -447,7 +468,7 @@ async def get_supported_lora_base_models() -> set[str]:
     supported = {
         str(model.get("base_model") or "").strip()
         for model in model_settings
-        if model.get("is_active", True)
+        if model.get("is_active", True) and model.get('supports_loras', True)
     }
     return {base_model for base_model in supported if base_model} or set(SUPPORTED_LORA_BASE_MODELS)
 
@@ -1501,6 +1522,11 @@ DYNAMIC_PROMPT_CATEGORY_VOTER_TRANSACTION_TYPE = "dynamic_category_vote_given"
 
 
 class JobData(BaseModel):
+    expected_credit_cost: Optional[int] = Field(default=None, ge=0)
+    reference_images: List[str] = Field(default_factory=list, max_length=2)
+    reference_image_uuids: List[str] = Field(default_factory=list, max_length=2)
+    parent_image_uuid: Optional[str] = Field(default=None, max_length=120)
+    root_image_uuid: Optional[str] = Field(default=None, max_length=120)
     character_id: Optional[str] = None
     character_look_id: Optional[str] = None
     prompt: str
@@ -3666,7 +3692,16 @@ async def submit_job(
     user: Optional[dict] = Depends(get_current_user),
 ):
     # Ensure model is always valid even if clients send stale/renamed ids.
+    edit_input = None
+    is_instruction_model = job_data.model in IMAGE_EDIT_MODEL_IDS
+    if is_instruction_model:
+        require_editing_user(user)
+        edit_input = await asyncio.to_thread(validate_image_edit_request, job_data)
+    elif job_data.job_type == 'instruction_edit' or job_data.reference_images:
+        raise HTTPException(400, 'Instruction editing requires an available editing model.')
     model_settings = await get_generation_models()
+    if is_instruction_model:
+        model_settings = [*[m for m in model_settings if m['model_id'] not in IMAGE_EDIT_MODEL_IDS], await get_image_edit_model_settings(job_data.model)]
     job_data.model = normalize_model_id(job_data.model, model_settings)
     active_model_setting = get_generation_model_by_id(job_data.model, model_settings)
     if not active_model_setting:
@@ -3753,6 +3788,8 @@ async def submit_job(
             )
         )
         
+        if is_instruction_model and job_data.expected_credit_cost != credit_cost:
+            raise HTTPException(409, f'Klein priority now costs {credit_cost} credits per image. Review the updated price and try again.')
         if user["credits"] < credit_cost:
             raise HTTPException(
                 status_code=402,
@@ -3799,7 +3836,7 @@ async def submit_job(
         (job_data.dynamic_prompting.template if job_data.dynamic_prompting and job_data.dynamic_prompting.template else job_data.prompt)
         or ""
     )
-    should_try_dynamic_prompt = bool(
+    should_try_dynamic_prompt = not is_instruction_model and bool(
         (job_data.dynamic_prompting and job_data.dynamic_prompting.enabled)
         or _has_dynamic_prompt_syntax(dynamic_prompt_candidate)
     )
@@ -3846,7 +3883,11 @@ async def submit_job(
 
     # Filter out prompts
     job_data.prompt, job_data.negative_prompt = await promptFilter(job_data)
-    job_data.negative_prompt = await fortify_default_negative(job_data.negative_prompt)
+    if is_instruction_model:
+        # Keep the shared prompt filter, but Klein has no negative conditioning.
+        job_data.negative_prompt = ''
+    else:
+        job_data.negative_prompt = await fortify_default_negative(job_data.negative_prompt)
     if dynamic_prompt_template:
         dynamic_expanded_prompt = job_data.prompt
 
@@ -3891,13 +3932,13 @@ async def submit_job(
                     color_inpaint, control_image, scheduler, steps, negative_prompt,
                     width, height, guidance_scale, seed, batch_size, strength,
                     job_type, model, fast_pass_code, rating, enable_upscale, fast_pass_enabled, 
-                    is_dev_job, loras, lossy_images, user_id, queue_type, credit_cost
+                    is_dev_job, loras, lossy_images, user_id, queue_type, credit_cost, edit_input
                 ) VALUES (
                     gen_random_uuid(), 'pending', NULL,
                     %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s, %s, %s
                 ) RETURNING id;
             """,
                 (
@@ -3929,6 +3970,7 @@ async def submit_job(
                     user_id,
                     queue_type,
                     credit_cost,
+                    json.dumps(edit_input) if edit_input is not None else None,
                 ),
             )
             job_id = await acur.fetchone()
@@ -4742,7 +4784,7 @@ async def get_generation_job_details(job_id: str) -> Optional[dict[str, Any]]:
                 SELECT id, status, create_date, COALESCE(fast_pass_enabled, FALSE),
                       finished_images, prompt, prompt_template, negative_prompt, seed, guidance_scale,
                        job_type, model, error_message, loras, lossy_images,
-                       user_id, credit_cost, COALESCE(refunded, FALSE), control_image
+                       user_id, credit_cost, COALESCE(refunded, FALSE), control_image, edit_input
                 FROM generation_queue
                 WHERE id = %s
                 """,
@@ -4776,6 +4818,7 @@ async def get_generation_job_details(job_id: str) -> Optional[dict[str, Any]]:
         "credit_cost": row[16],
         "refunded": row[17],
         "control_image": row[18],
+        "edit_provenance": edit_provenance(row[19]),
     }
 
 
@@ -5021,12 +5064,13 @@ async def _run_hash_persistence_task(job_id: str, task_func, *args):
 
 
 @app.post("/get_job/")
-async def get_job(job_data: GetJobData, background_tasks: BackgroundTasks):
+async def get_job(job_data: GetJobData, background_tasks: BackgroundTasks, user: Optional[dict] = Depends(get_current_user)):
     metadata = {}
     error_message = None
     refund_info = None  # Will be populated if a refund is issued
 
     job_details = await get_generation_job_details(job_data.job_id)
+    assert_edit_job_owner(job_details, user)
 
     if not job_details:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -5049,6 +5093,7 @@ async def get_job(job_data: GetJobData, background_tasks: BackgroundTasks):
     job_credit_cost = job_details["credit_cost"]
     job_refunded = job_details["refunded"]
     metadata['regional_prompting'] = parse_regional_prompting(job_details["control_image"])
+    metadata['edit_provenance'] = job_details.get('edit_provenance')
 
     # Helper function to issue refund if eligible
     async def try_refund(reason: str) -> dict | None:
@@ -5083,7 +5128,7 @@ async def get_job(job_data: GetJobData, background_tasks: BackgroundTasks):
 
             # Add watermark and metadata
             watermarked_image_base64 = []
-            for i in range(4):
+            for i in range(len(base64_strings)):
                 image = await asyncio.to_thread(decode_base64_to_image, base64_strings[i])
                 watermarked_image_base64.append(
                     await add_image_metadata(image.convert("RGB"), metadata, lossy_image=metadata['lossy_images'])
@@ -5091,14 +5136,9 @@ async def get_job(job_data: GetJobData, background_tasks: BackgroundTasks):
 
             # Generate hashes for each image and store them in DB along with image info
             # Pass the results for images and other necessary data to the background task
-            _schedule_hash_persistence(
-                job_id,
-                background_tasks,
-                process_images_and_store_hashes,
-                watermarked_image_base64,
-                metadata,
-                job_data,
-            )
+            if job_details['model'] not in IMAGE_EDIT_MODEL_IDS:
+                _schedule_hash_persistence(job_id, background_tasks, process_images_and_store_hashes,
+                                           watermarked_image_base64, metadata, job_data)
 
             return JSONResponse(
                 content={
@@ -5106,6 +5146,7 @@ async def get_job(job_data: GetJobData, background_tasks: BackgroundTasks):
                     "result": watermarked_image_base64,
                     "prompt": job_details["prompt"],
                     "prompt_template": job_details.get("prompt_template"),
+                    "edit_provenance": job_details.get("edit_provenance"),
                 }
             )
         else:
@@ -5150,9 +5191,10 @@ async def get_job(job_data: GetJobData, background_tasks: BackgroundTasks):
 
 
 @app.post("/get_job_status/")
-async def get_job_status(job_data: GetJobData, background_tasks: BackgroundTasks):
+async def get_job_status(job_data: GetJobData, background_tasks: BackgroundTasks, user: Optional[dict] = Depends(get_current_user)):
     """Lightweight status-only endpoint for polling. Returns no image data."""
     job_details = await get_generation_job_details(job_data.job_id)
+    assert_edit_job_owner(job_details, user)
 
     if not job_details:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -5166,7 +5208,7 @@ async def get_job_status(job_data: GetJobData, background_tasks: BackgroundTasks
 
     if job_status == "completed":
         finished_images = _split_finished_images(job_details["finished_images"])
-        if finished_images:
+        if finished_images and job_details['model'] not in IMAGE_EDIT_MODEL_IDS:
             _schedule_hash_persistence(
                 str(job_data.job_id),
                 background_tasks,
@@ -5217,12 +5259,13 @@ async def get_job_status(job_data: GetJobData, background_tasks: BackgroundTasks
 
 
 @app.get("/get_job_image/{job_id}/{image_index}")
-async def get_job_image(job_id: str, image_index: int):
+async def get_job_image(job_id: str, image_index: int, user: Optional[dict] = Depends(get_current_user)):
     """Return a single generated image as binary. Index 0-3 for the 4 images."""
     if image_index < 0 or image_index > 3:
         raise HTTPException(status_code=400, detail="image_index must be 0-3")
 
     job_details = await get_generation_job_details(job_id)
+    assert_edit_job_owner(job_details, user)
 
     if not job_details:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -5260,6 +5303,7 @@ async def get_job_image(job_id: str, image_index: int):
         "loras": loras,
         "lossy_images": lossy_images,
         "regional_prompting": parse_regional_prompting(job_details["control_image"]),
+        "edit_provenance": job_details.get("edit_provenance"),
     }
 
     image = await asyncio.to_thread(decode_base64_to_image, base64_strings[image_index])
@@ -6267,13 +6311,15 @@ async def claim_daily_bonus(user: dict = Depends(require_auth)):
 
 
 @app.get("/models")
-async def get_generation_model_catalog():
+async def get_generation_model_catalog(user: Optional[dict] = Depends(get_current_user)):
     """Get active generation models and editable website settings. Public endpoint."""
     model_settings = await get_generation_models()
+    if not editing_allowed(user):
+        model_settings = [m for m in model_settings if m['model_id'] not in IMAGE_EDIT_MODEL_IDS]
     supported_base_models = {
         str(model.get("base_model") or "").strip()
         for model in model_settings
-        if model.get("is_active", True)
+        if model.get("is_active", True) and model.get("supports_loras", True)
     }
     return {
         "default_model": get_default_generation_model_id(model_settings),
@@ -6285,9 +6331,12 @@ async def get_generation_model_catalog():
 
 
 @app.get("/credits/cost/{model}")
-async def get_model_credit_cost(model: str):
+async def get_model_credit_cost(model: str, user: Optional[dict] = Depends(get_current_user)):
     """Get the credit cost for a specific model. Public endpoint."""
     model_settings = await get_generation_models()
+    if model in IMAGE_EDIT_MODEL_IDS:
+        require_editing_user(user)
+        model_settings = [*[m for m in model_settings if m['model_id'] not in IMAGE_EDIT_MODEL_IDS], await get_image_edit_model_settings(model)]
     normalized_model = normalize_model_id(model, model_settings)
     model_setting = get_generation_model_by_id(normalized_model, model_settings)
     if not model_setting:
@@ -6311,9 +6360,11 @@ async def get_model_credit_cost(model: str):
 
 
 @app.get("/credits/costs")
-async def get_all_credit_costs():
+async def get_all_credit_costs(user: Optional[dict] = Depends(get_current_user)):
     """Get credit costs for all models. Public endpoint."""
     model_settings = await get_generation_models()
+    if not editing_allowed(user):
+        model_settings = [m for m in model_settings if m['model_id'] not in IMAGE_EDIT_MODEL_IDS]
     costs, lora_costs, models = _model_maps_from_settings(model_settings)
     return {
         "costs": costs,
@@ -7966,8 +8017,11 @@ async def readiness_check():
 
 # New endpoint to cancel a pending job by ID
 @app.delete("/cancel_job/{job_id}/")
-async def cancel_job(job_id: str):
+async def cancel_job(job_id: str, user: Optional[dict] = Depends(get_current_user)):
     """Cancel a job by deleting it from the queue if it is still pending."""
+    owner_scope = (job_id, list(IMAGE_EDIT_MODEL_IDS),
+                   user.get('user_id') if isinstance(user, dict) else None,
+                   editing_allowed(user))
     async with db_pool.connection() as aconn:
         async with aconn.cursor() as acur:
             # Attempt to delete only if job is still pending, and get user/credit info for refund
@@ -7975,9 +8029,10 @@ async def cancel_job(job_id: str):
                 """
                 DELETE FROM generation_queue
                 WHERE id = %s AND status = 'pending'
+                  AND (NOT COALESCE(model = ANY(%s), FALSE) OR (user_id = %s AND %s))
                 RETURNING id, user_id, queue_type, credit_cost;
                 """,
-                (job_id,),
+                owner_scope,
             )
             deleted = await acur.fetchone()
             if deleted:
@@ -8011,9 +8066,10 @@ async def cancel_job(job_id: str):
             # If not deleted, check if it exists and report why it can't be cancelled
             await acur.execute(
                 """
-                SELECT status FROM generation_queue WHERE id = %s;
+                SELECT status FROM generation_queue WHERE id = %s
+                  AND (NOT COALESCE(model = ANY(%s), FALSE) OR (user_id = %s AND %s));
                 """,
-                (job_id,),
+                owner_scope,
             )
             row = await acur.fetchone()
             if not row:
@@ -8027,6 +8083,7 @@ async def cancel_job(job_id: str):
 # ============================================================================
 
 class SyncImageRequest(BaseModel):
+    edit_provenance: Optional[ImageEditProvenance] = None
     character_id: Optional[str] = None
     character_look_id: Optional[str] = None
     image_uuid: str
@@ -8163,9 +8220,9 @@ async def sync_image(request: SyncImageRequest, user: dict = Depends(require_aut
                 INSERT INTO user_synced_images (
                     user_id, image_uuid, prompt, prompt_summary, prompt_template, negative_prompt,
                     model, seed, cfg, width, height, aspect_ratio,
-                    is_favorite, sync_priority, loras, regional_prompting, tags, image_blob, character_id, character_look_id, updated_at
+                    is_favorite, sync_priority, loras, regional_prompting, tags, image_blob, character_id, character_look_id, edit_provenance, updated_at
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW()
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW()
                 )
                 ON CONFLICT (user_id, image_uuid) DO UPDATE SET
                     prompt = EXCLUDED.prompt,
@@ -8186,6 +8243,7 @@ async def sync_image(request: SyncImageRequest, user: dict = Depends(require_aut
                     image_blob = EXCLUDED.image_blob,
                     character_id = coalesce(EXCLUDED.character_id, user_synced_images.character_id),
                     character_look_id = coalesce(EXCLUDED.character_look_id, user_synced_images.character_look_id),
+                    edit_provenance = EXCLUDED.edit_provenance,
                     updated_at = NOW()
                 """,
                 (
@@ -8196,7 +8254,8 @@ async def sync_image(request: SyncImageRequest, user: dict = Depends(require_aut
                     json.dumps(request.loras or []),
                     json.dumps(request.regional_prompting) if request.regional_prompting is not None else None,
                     json.dumps(request.tags or []),
-                    image_blob, attribution[0] if attribution else None, attribution[1] if attribution else None
+                    image_blob, attribution[0] if attribution else None, attribution[1] if attribution else None,
+                    request.edit_provenance.model_dump_json() if request.edit_provenance else None,
                 )
             )
             await aconn.commit()
@@ -8269,7 +8328,7 @@ async def get_synced_images(include_blobs: bool = True, user: dict = Depends(req
                 query = """
                 SELECT image_uuid, prompt, prompt_summary, prompt_template, negative_prompt, model,
                        seed, cfg, width, height, aspect_ratio, is_favorite,
-                       sync_priority, loras, regional_prompting, tags, image_blob, created_at, character_id, character_look_id
+                       sync_priority, loras, regional_prompting, tags, image_blob, created_at, character_id, character_look_id, edit_provenance
                 FROM user_synced_images
                 WHERE user_id = %s
                 ORDER BY sync_priority DESC, created_at DESC
@@ -8278,7 +8337,7 @@ async def get_synced_images(include_blobs: bool = True, user: dict = Depends(req
                 query = """
                 SELECT image_uuid, prompt, prompt_summary, prompt_template, negative_prompt, model,
                        seed, cfg, width, height, aspect_ratio, is_favorite,
-                       sync_priority, loras, regional_prompting, tags, created_at, character_id, character_look_id
+                       sync_priority, loras, regional_prompting, tags, created_at, character_id, character_look_id, edit_provenance
                 FROM user_synced_images
                 WHERE user_id = %s
                 ORDER BY sync_priority DESC, created_at DESC
@@ -8312,8 +8371,9 @@ async def get_synced_images(include_blobs: bool = True, user: dict = Depends(req
             "tags": row[15] if row[15] else [],
             "image_blob": image_blob_b64,
             "created_at": created_at.isoformat() if created_at else None,
-            "character_id": str(row[-2]) if row[-2] else None,
-            "character_look_id": str(row[-1]) if row[-1] else None
+            "character_id": str(row[-3]) if row[-3] else None,
+            "character_look_id": str(row[-2]) if row[-2] else None,
+            "edit_provenance": row[-1],
         })
     
     return images
