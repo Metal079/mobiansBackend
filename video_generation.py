@@ -12,7 +12,7 @@ from typing import Any, Awaitable, Callable, Optional
 import jwt
 from dotenv import load_dotenv
 from fastapi import Depends, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel
 

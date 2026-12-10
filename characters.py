@@ -15,7 +15,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from character_queries import page as character_page
-from character_support import search_query, read_cursor, next_cursor, refresh_search, save_hash, find_save, record_save, validate_attribution
+from character_support import refresh_search, save_hash, find_save, record_save, validate_attribution
 from character_support import CLIENT_EVENT_TYPES, MAX_SOURCE_LENGTH, clean_source, record_event, record_client_event
 from image_edit import ImageEditProvenance
 

@@ -25,7 +25,7 @@ if sys.platform == "win32":
 
 import aiohttp
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends, Header, UploadFile, File, Form, Query, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -61,7 +61,7 @@ from dynamic_prompts.library import (
     DEFAULT_WILDCARD_ITEMS,
     WILDCARD_SET_ID,
 )
-from helper_functions import *
+from helper_functions import add_image_metadata, compute_eta_seconds, get_jobs_per_sec
 from helper_functions import _add_watermark_sync, _watermark_layer
 from video_generation import register_video_routes, video_completion_notifier_task
 from characters import register_character_routes
@@ -81,8 +81,6 @@ from account_linking import (
 )
 
 load_dotenv()
-
-PROFILING = False  # Set this from a settings model
 
 LOG_LEVEL_NAME = os.environ.get("LOG_LEVEL", "INFO").upper()
 LOG_LEVEL = getattr(logging, LOG_LEVEL_NAME, logging.INFO)
@@ -569,7 +567,6 @@ def is_supported_lora_base_model(
 
 app = FastAPI()
 security = HTTPBearer(auto_error=False)
-fastpass_cache = {}  # In-memory cache for FastPass data
 civitai_link_cache: Dict[int, str] = {}
 session = None
 # Define db_pool as a global variable
@@ -940,14 +937,11 @@ async def startup_event():
         logger.exception("Error initializing database pool")
 
     global session
-    global r
 
     _get_delivery_coordinator()
 
     session = aiohttp.ClientSession(trust_env=True)
 
-    # asyncio.create_task(refresh_fastpass_cache())
-    
     # Start orphaned job cleanup background task
     asyncio.create_task(orphaned_job_cleanup_task())
 
@@ -1566,27 +1560,6 @@ async def get_upscale_credit_cost(model: str, loras: Optional[List[Dict[str, Any
     if not model_setting:
         raise HTTPException(status_code=503, detail="Generation model settings are inconsistent.")
     return _calculate_model_credit_cost(model_setting, loras, UPSCALE_CREDIT_MULTIPLIER, region_loras)
-
-
-async def get_hires_credit_cost(model: str, loras: Optional[List[Dict[str, Any]]] = None,
-                                region_loras: Optional[List[Dict[str, Any]]] = None) -> int:
-    """Get the credit cost for a hi-res (generate+upscale) job (base model cost * 4 + LoRA costs * 4)."""
-    model_settings = await get_generation_models()
-    normalized_model = normalize_model_id(model, model_settings)
-    model_setting = get_generation_model_by_id(normalized_model, model_settings)
-    if not model_setting:
-        raise HTTPException(status_code=503, detail="Generation model settings are inconsistent.")
-    return _calculate_model_credit_cost(model_setting, loras, HIRES_CREDIT_MULTIPLIER, region_loras)
-
-
-class ImageData(BaseModel):
-    url: Optional[str] = None
-    width: Optional[int]
-    height: Optional[int]
-    aspectRatio: Optional[str]
-    base64: str
-    UUID: Optional[str]
-    rated: Optional[bool]
 
 
 class DynamicPromptingConfig(BaseModel):
@@ -5321,15 +5294,6 @@ async def set_fastpass_expiration_date(fast_pass_code: str, days_from_today: int
 async def validate_fastpass(
     fast_pass_code: str, background_tasks: BackgroundTasks
 ) -> bool:
-    # if fast_pass_code in fastpass_cache:
-    #     expiration_date = fastpass_cache[fast_pass_code]
-    #     if expiration_date is None or expiration_date >= datetime.now():
-    #         background_tasks.add_task(increment_fastpass_use_count, fast_pass_code)
-    #         return True
-    #     else:
-    #         return False
-    # else:
-    # FastPass data not found in cache, query the database
     async with db_pool.connection() as aconn:
         async with aconn.cursor() as acur:
             await acur.execute(
@@ -5347,7 +5311,6 @@ async def validate_fastpass(
                 return False
 
             expiration_date = row[0]
-            # fastpass_cache[fast_pass_code] = expiration_date  # Store in cache
 
             # We need to set the code to expire at current date + fastpass_days
             if expiration_date is None:
@@ -5364,10 +5327,6 @@ async def validate_fastpass(
 
 
 class GetJobData(BaseModel):
-    job_id: str
-
-
-class JobRetryInfo(BaseModel):
     job_id: str
 
 
