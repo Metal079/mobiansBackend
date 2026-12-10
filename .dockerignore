@@ -1,0 +1,25 @@
+
+image_edit_evaluation.json
+
+# Runtime secrets are supplied by docker run --env-file.
+.env
+.env.*
+**/.env
+**/.env.*
+
+# Local development files and generated logs are not application dependencies.
+.git
+.github
+.vscode
+.cache
+.pytest_cache
+venv
+.venv
+**/__pycache__
+*.pyc
+*.pyo
+*.log
+*.log.*
+error_log.txt
+.generation-monitor-state.json
+.generation-monitor-state.tmp

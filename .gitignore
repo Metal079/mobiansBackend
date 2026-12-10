@@ -1,6 +1,13 @@
 *__pycache__
 *venv
 .env
-dockerfile
 create_docker_container.txt
 .env.prod
+.generation-monitor-state.json
+.generation-monitor-state.tmp
+*.log
+*.log.*
+error_log.txt
+*.ptx
+*.cache
+image_edit_evaluation.json
