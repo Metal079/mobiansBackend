@@ -27,8 +27,13 @@ import aiohttp
 import psycopg_pool
 from dotenv import load_dotenv
 from psycopg.rows import dict_row
+from PIL import Image
 
 from video_core import build_minimax_h3_workflow, load_workflow_template
+from video_original_audio import replace_generated_audio, prepare_audio_guidance, verify_guided_output
+from video_watermark import watermark_generated_video
+from video_extension_core import (ExtensionMedia, build_extension_workflow, normalize_extension_source,
+    prepare_extension_guide, probe_extension_media, join_extension, run_ffmpeg)
 
 
 load_dotenv()
@@ -86,6 +91,8 @@ def _safe_local_path(root: Path, subfolder: str | None, filename: str) -> Path:
 
 
 def _video_output(history: Any) -> dict[str, str] | None:
+    if not isinstance(history, dict) or not isinstance(history.get("outputs"), dict):
+        return None
     candidates: list[dict[str, Any]] = []
 
     def visit(value: Any) -> None:
@@ -98,15 +105,17 @@ def _video_output(history: Any) -> dict[str, str] | None:
             for nested in value:
                 visit(nested)
 
-    visit(history)
+    # Every video workflow saves its result through SaveVideo node 92.
+    # LoadVideo also returns video previews in history, but those are inputs.
+    visit(history["outputs"].get("92"))
     video_extensions = {".mp4", ".webm", ".mov", ".mkv"}
     for item in candidates:
         filename = str(item.get("filename") or "")
-        if Path(filename).suffix.lower() in video_extensions:
+        if item.get("type") == "output" and Path(filename).suffix.lower() in video_extensions:
             return {
                 "filename": filename,
                 "subfolder": str(item.get("subfolder") or ""),
-                "type": str(item.get("type") or "output"),
+                "type": "output",
             }
     return None
 
@@ -150,6 +159,8 @@ class VideoWorker:
             self.template["143"]["inputs"]["strength_model"],
         )
         self.health_valid_until = 0.0
+        self.extension_ready = False
+        self.original_audio_guidance_ready = False
 
     async def start(self) -> None:
         await self.pool.open()
@@ -159,7 +170,10 @@ class VideoWorker:
         if not await self._take_singleton_lock():
             raise RuntimeError("Another MiniMax H3 video worker already holds the database lock")
         await self.cleanup_expired_files()
-        await self.reconcile_processing_jobs()
+        try:
+            await self.reconcile_processing_jobs()
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            logger.warning("Startup reconciliation deferred until ComfyUI returns: %s", exc)
         heartbeat = asyncio.create_task(self.heartbeat_loop())
         cleanup = asyncio.create_task(self.cleanup_loop())
         try:
@@ -211,10 +225,17 @@ class VideoWorker:
             return False, f"Output storage unavailable: {exc}"
 
     async def _publish_heartbeat(self, status: str | None = None, message: str | None = None) -> None:
+        previous_status = self.worker_status
         if status:
             self.worker_status = status
         if message is not None:
             self.worker_message = message[:500]
+        if self.worker_status != previous_status:
+            unhealthy = {"offline", "low_storage"}
+            if self.worker_status in unhealthy:
+                logger.error("Video service unavailable (%s): %s", self.worker_status, self.worker_message)
+            elif previous_status in unhealthy:
+                logger.info("Video service recovered (%s): %s", self.worker_status, self.worker_message)
         try:
             async with self.pool.connection() as conn:
                 async with conn.cursor() as cur:
@@ -223,7 +244,14 @@ class VideoWorker:
                         UPDATE video_service_state
                         SET worker_heartbeat_at = NOW(), worker_status = %s,
                             worker_message = %s, current_job_id = %s,
-                            disk_free_bytes = %s, disk_total_bytes = %s, updated_at = NOW()
+                            disk_free_bytes = %s, disk_total_bytes = %s, updated_at = NOW(),
+                            extension_heartbeat_at = CASE WHEN %s THEN NOW() ELSE NULL END,
+                            extension_v2_heartbeat_at = CASE WHEN %s THEN NOW() ELSE NULL END,
+                            extension_output_heartbeat_at = CASE WHEN %s THEN NOW() ELSE NULL END,
+                            original_audio_heartbeat_at = NOW(),
+                            original_audio_guidance_heartbeat_at = CASE WHEN %s THEN NOW() ELSE NULL END,
+                            original_audio_guidance_version = %s,
+                            ref2v_short_heartbeat_at = NOW()
                         WHERE id = 1
                         """,
                         (
@@ -232,6 +260,11 @@ class VideoWorker:
                             self.current_job_id,
                             self.disk_free_bytes,
                             self.disk_total_bytes,
+                            bool(getattr(self, "extension_ready", False)),
+                            bool(getattr(self, "extension_ready", False)),
+                            bool(getattr(self, "extension_ready", False)),
+                            bool(getattr(self, "original_audio_guidance_ready", False)),
+                            int(bool(getattr(self, "original_audio_guidance_ready", False))),
                         ),
                     )
                     if self.current_job_id:
@@ -253,7 +286,9 @@ class VideoWorker:
             if not storage_ok and not self.current_job_id:
                 await self._publish_heartbeat("low_storage", storage_message)
             else:
-                await self._publish_heartbeat(message=storage_message if not self.current_job_id else self.worker_message)
+                # Storage telemetry must not erase the dependency failure that
+                # explains why a live worker cannot accept jobs.
+                await self._publish_heartbeat()
             try:
                 await asyncio.wait_for(self.stop_event.wait(), timeout=HEARTBEAT_SECONDS)
             except asyncio.TimeoutError:
@@ -274,6 +309,7 @@ class VideoWorker:
         now = asyncio.get_running_loop().time()
         if not force and now < self.health_valid_until:
             return True, "ComfyUI nodes, models, and GIF conversion validated"
+        self.original_audio_guidance_ready = False
         try:
             async with self.http.get(f"{COMFY_BASE_URL}/system_stats") as response:
                 if response.status != 200:
@@ -303,6 +339,11 @@ class VideoWorker:
         missing_models = sorted(model for model in EXPECTED_MODELS if model not in serialized)
         if missing_models:
             return False, "Missing workflow models: " + ", ".join(missing_models)
+        self.extension_ready = "MiniMaxH3AddGuide" in object_info
+        guidance = build_minimax_h3_workflow(generation_mode="ref2v", reference_videos=[{"name": "reference.mp4"}],
+            original_audio_name="audio.wav", original_audio_reference=0, prompt="Health check", audio_prompt=None,
+            duration_seconds=5, aspect_ratio="square", seed=0, job_id="health", template=self.template)
+        self.original_audio_guidance_ready = all(node["class_type"] in object_info for node in guidance.values())
         self.health_valid_until = now + 60
         return True, "ComfyUI nodes, models, and GIF conversion validated"
 
@@ -312,6 +353,10 @@ class VideoWorker:
             env_filter = "AND is_dev_job = FALSE"
         elif VIDEO_JOB_ENV == "development":
             env_filter = "AND is_dev_job = TRUE"
+        if not getattr(self, "extension_ready", False):
+            env_filter += " AND generation_mode <> 'extend'"
+        if not getattr(self, "original_audio_guidance_ready", False):
+            env_filter += " AND NOT original_audio_guidance"
         sql = f"""
             UPDATE video_generation_queue
             SET status = 'processing', started_at = COALESCE(started_at, NOW()),
@@ -384,7 +429,15 @@ class VideoWorker:
                 continue
 
             if await self._has_processing_jobs():
-                await self.reconcile_processing_jobs(skip_health_check=True)
+                try:
+                    await self.reconcile_processing_jobs(skip_health_check=True)
+                except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    await self._publish_heartbeat("offline", f"Waiting to recover video jobs: {exc}")
+                    await self._wait_poll()
+                    continue
+                if await self._has_processing_jobs():
+                    await self._wait_poll()
+                    continue
 
             job = await self._claim_job()
             if not job:
@@ -438,12 +491,198 @@ class VideoWorker:
                 await cur.execute("SELECT * FROM video_generation_references WHERE job_id = %s ORDER BY kind, position", (job_id,))
                 return [dict(row) for row in await cur.fetchall()]
 
+    async def extension_inputs(self, job_id: str) -> dict[str, Any]:
+        async with self.pool.connection() as conn:
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute("SELECT * FROM video_generation_extensions WHERE job_id=%s", (job_id,))
+                row = await cur.fetchone()
+        if not row:
+            raise RuntimeError("Extension source information is missing")
+        return dict(row)
+
+    def _extension_input_folder(self, job_id: str) -> Path:
+        job_id = str(uuid.UUID(job_id))
+        folder = _safe_local_path(COMFY_INPUT_ROOT, "video_extensions", job_id)
+        if folder.parent != (COMFY_INPUT_ROOT / "video_extensions").resolve() or folder.name != job_id:
+            raise ValueError("Extension input directory is outside its job sandbox")
+        return folder
+
+    def _extension_output_folder(self, job_id: str) -> Path:
+        job_id = str(uuid.UUID(job_id))
+        folder = _safe_local_path(COMFY_OUTPUT_ROOT, "video/MiniMax_H3/extensions", job_id)
+        if folder.parent != (COMFY_OUTPUT_ROOT / "video/MiniMax_H3/extensions").resolve() or folder.name != job_id:
+            raise ValueError("Extension output directory is outside its job sandbox")
+        return folder
+
+    async def prepare_extension_inputs(self, job: dict[str, Any]) -> tuple[dict, ExtensionMedia, str, bool]:
+        job_id = str(job["id"])
+        extension = await self.extension_inputs(job_id)
+        folder = self._extension_input_folder(job_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        source_path = folder / "source.mp4"
+        if extension.get("source_input_name") and source_path.is_file():
+            info = await asyncio.to_thread(probe_extension_media, source_path)
+        elif extension.get("source_media"):
+            temporary = folder / "source.part.mp4"
+            temporary.write_bytes(bytes(extension["source_media"]))
+            info = await asyncio.to_thread(probe_extension_media, temporary)
+            temporary.replace(source_path)
+        elif extension.get("source_job_id"):
+            async with self.pool.connection() as conn:
+                async with conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute("SELECT * FROM video_generation_queue WHERE id=%s AND user_id=%s", (extension["source_job_id"],job["user_id"]))
+                    original = await cur.fetchone()
+            # Expired timestamps are allowed here: booking pinned this completed
+            # source before expiration, and cleanup honors active descendants.
+            if not original or original["status"] != "completed" or not original.get("output_filename"):
+                raise RuntimeError("The original video is no longer available")
+            original_path = _safe_local_path(COMFY_OUTPUT_ROOT, original.get("output_subfolder"), original["output_filename"])
+            info = await asyncio.to_thread(normalize_extension_source, original_path, source_path, allow_copy=True)
+        else:
+            raise RuntimeError("The extension has no recoverable source video")
+        relative_source = source_path.relative_to(COMFY_INPUT_ROOT).as_posix()
+        async with self.pool.connection() as conn:
+            await conn.execute("""UPDATE video_generation_extensions SET source_input_name=%s,source_media=NULL,
+                source_frame_count=%s,source_width=%s,source_height=%s,source_has_audio=%s WHERE job_id=%s""",
+                (relative_source,info.frames,info.width,info.height,info.has_audio,job_id))
+            await conn.execute("UPDATE video_generation_queue SET width=%s,height=%s,output_frame_count=%s WHERE id=%s AND status='processing'",
+                (info.width,info.height,info.frames+extension["added_frame_count"],job_id))
+            await conn.commit()
+        extension["source_input_name"] = relative_source
+        guide = folder / "guide.mov"
+        guide_audio = await asyncio.to_thread(prepare_extension_guide, source_path, guide, info,
+            continue_audio=not job.get("disable_sound"), context_frames=extension["context_frame_count"])
+        return extension, info, guide.relative_to(COMFY_INPUT_ROOT).as_posix(), guide_audio
+
+    async def prepare_extension_output(self, job: dict, output: dict) -> dict:
+        extension = await self.extension_inputs(str(job["id"]))
+        info = ExtensionMedia(extension["source_width"],extension["source_height"],
+                              extension["source_frame_count"],extension["source_has_audio"])
+        folder = self._extension_output_folder(str(job["id"]))
+        folder.mkdir(parents=True, exist_ok=True)
+        gif_output = job.get("output_format") == "gif"
+        if gif_output and (folder / "complete.gif").is_file():
+            return await asyncio.to_thread(self.verify_extension_gif, folder / "complete.gif", info,
+                                           extension["added_frame_count"])
+        if not extension.get("source_input_name"):
+            raise RuntimeError("The prepared extension source is unavailable")
+        source = _safe_local_path(COMFY_INPUT_ROOT, None, extension["source_input_name"])
+        raw = _safe_local_path(COMFY_OUTPUT_ROOT, output.get("subfolder"), output["filename"])
+        destination = folder / "complete.mp4"
+        await self.update_progress(str(job["id"]), 97)
+        merged = await asyncio.to_thread(join_extension, source, raw, destination, info,
+            added_frames=extension["added_frame_count"], context_frames=extension["context_frame_count"],
+            continue_audio=not job.get("disable_sound") and not gif_output)
+        result = dict(filename=destination.name,subfolder=folder.relative_to(COMFY_OUTPUT_ROOT).as_posix(),type="output",
+                    frame_count=merged.frames,width=merged.width,height=merged.height,has_audio=merged.has_audio)
+        if gif_output:
+            await self.convert_gif_output(job, result)
+            return await asyncio.to_thread(self.verify_extension_gif, folder / "complete.gif", info,
+                                           extension["added_frame_count"])
+        return result
+
+    def verify_extension_gif(self, path: Path, source: ExtensionMedia, added_frames: int) -> dict:
+        # Queue frame counts describe a 24 fps timeline, including GIF outputs.
+        # Use the GIF's actual delays so it can be selected as a source again.
+        duration_ms = 0
+        with Image.open(path) as gif:
+            if gif.format != "GIF" or gif.size != (source.width, source.height):
+                raise RuntimeError("The combined GIF has an unexpected format or resolution")
+            for frame in range(gif.n_frames):
+                gif.seek(frame)
+                gif.load()
+                duration_ms += gif.info.get("duration", 0)
+        frames = round(duration_ms * 24 / 1000)
+        if abs(frames - source.frames - added_frames) > 2 or duration_ms <= 0:
+            raise RuntimeError("The combined GIF has an unexpected duration")
+        return dict(filename=path.name,subfolder=path.parent.relative_to(COMFY_OUTPUT_ROOT).as_posix(),
+                    type="output",frame_count=frames,width=source.width,height=source.height,has_audio=False)
+
+    def cleanup_extension_files(self, job_id: str, *, expired: bool = False) -> None:
+        # These UUID directories are resolved under the configured media roots;
+        # neither original/parent files nor client filenames are deletion targets.
+        inputs = self._extension_input_folder(job_id)
+        if inputs.exists():
+            shutil.rmtree(inputs)
+        outputs = self._extension_output_folder(job_id)
+        if outputs.exists():
+            if expired:
+                shutil.rmtree(outputs)
+            else:
+                for path in outputs.glob("raw*.mp4"):
+                    path.unlink(missing_ok=True)
+
+    async def prepare_reference_inputs(self, job: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
+        job_id = str(job["id"])
+        reference_images: list[str] = []
+        reference_videos: list[dict[str, Any]] = []
+        references = await self.reference_inputs(job_id)
+        if len(references) != int(job.get("reference_image_count") or 0) + int(job.get("reference_video_count") or 0):
+            raise RuntimeError("Reference media is missing")
+        for reference in references:
+            if not reference.get("media"):
+                raise RuntimeError("Reference media data is missing")
+            selected = (bool(job.get("original_audio_guidance")) and reference["kind"] == "video"
+                        and reference["position"] == job.get("original_audio_reference"))
+            if selected:
+                video, _ = await asyncio.to_thread(prepare_audio_guidance, bytes(reference["media"]),
+                    bytes(job.get("original_audio") or b""), self._audio_guidance_folder(job_id), int(job["output_frame_count"]))
+                name = video.relative_to(COMFY_INPUT_ROOT).as_posix()
+            else:
+                name = await self.upload_frame(job_id, f"ref_{reference['kind']}_{reference['position']}",
+                                               bytes(reference["media"]), reference["mime_type"])
+            # Retain source bytes until ComfyUI accepts the prompt, so a
+            # restart during upload can recover the job.
+            async with self.pool.connection() as conn:
+                await conn.execute("UPDATE video_generation_references SET input_name = %s WHERE job_id = %s AND kind = %s AND position = %s",
+                                   (name, job_id, reference["kind"], reference["position"]))
+            if reference["kind"] == "image":
+                reference_images.append(name)
+            else:
+                reference_videos.append({"name": name, "use_audio": bool(reference["use_audio"])})
+
+        return reference_images, reference_videos
+
+    def _audio_guidance_folder(self, job_id: str) -> Path:
+        return _safe_local_path(COMFY_INPUT_ROOT, "video_audio_guidance", str(uuid.UUID(job_id)))
+
+    def cleanup_audio_guidance(self, job_id: str) -> None:
+        folder = self._audio_guidance_folder(job_id)
+        # The UUID path is resolved and checked against COMFY_INPUT_ROOT above.
+        if folder.exists():
+            shutil.rmtree(folder)
+
     async def process_job(self, job: dict[str, Any]) -> None:
         job_id = str(job["id"])
         mode = job.get("generation_mode") or "fl2v"
         first_name = last_name = None
         reference_images: list[str] = []
         reference_videos: list[dict[str, Any]] = []
+        if mode in {"ref2v", "extend"}:
+            reference_images, reference_videos = await self.prepare_reference_inputs(job)
+        if mode == "extend":
+            if reference_videos:
+                raise RuntimeError("Extensions only support reference images")
+            extension, info, guide, guide_audio = await self.prepare_extension_inputs(job)
+            scene_name = None
+            if reference_images:
+                folder = self._extension_input_folder(job_id)
+                scene = folder / "scene.png"
+                await asyncio.to_thread(run_ffmpeg, ["-protocol_whitelist", "file,pipe", "-i", folder / "source.mp4",
+                    "-vf", f"select=eq(n\\,{info.frames - 1})", "-frames:v", 1, scene])
+                scene_name = scene.relative_to(COMFY_INPUT_ROOT).as_posix()
+            workflow = build_extension_workflow(guide_name=guide,info=info,duration_seconds=job["duration_seconds"],
+                added_frames=extension["added_frame_count"],context_frames=extension["context_frame_count"],
+                continue_audio=not job.get("disable_sound"),guide_has_audio=guide_audio,
+                prompt=job["prompt"],audio_prompt=job.get("audio_prompt"),seed=job["seed"],job_id=job_id,template=self.template,
+                reference_images=reference_images,scene_reference=scene_name)
+            prompt_id, client_id = await self.submit_prompt(job_id,workflow,None,None)
+            history = await self.wait_for_prompt(job_id,prompt_id,client_id)
+            output = _video_output(history)
+            if not output:
+                raise RuntimeError("ComfyUI completed without returning an extension")
+            await self.complete_job(job_id, await self.prepare_extension_output(job,output))
+            return
         if mode == "fl2v":
             if not job.get("first_frame"):
                 raise RuntimeError("First-frame data is missing")
@@ -454,24 +693,6 @@ class VideoWorker:
                 last_name = await self.upload_frame(job_id, "last", bytes(job["last_frame"]))
                 async with self.pool.connection() as conn:
                     await conn.execute("UPDATE video_generation_queue SET last_input_name = %s WHERE id = %s", (last_name, job_id))
-        else:
-            references = await self.reference_inputs(job_id)
-            if len(references) != int(job.get("reference_image_count") or 0) + int(job.get("reference_video_count") or 0):
-                raise RuntimeError("Reference media is missing")
-            for reference in references:
-                if not reference.get("media"):
-                    raise RuntimeError("Reference media data is missing")
-                name = await self.upload_frame(job_id, f"ref_{reference['kind']}_{reference['position']}",
-                                               bytes(reference["media"]), reference["mime_type"])
-                # Retain source bytes until ComfyUI accepts the prompt, so a
-                # restart during upload can recover the job.
-                async with self.pool.connection() as conn:
-                    await conn.execute("UPDATE video_generation_references SET input_name = %s WHERE job_id = %s AND kind = %s AND position = %s",
-                                       (name, job_id, reference["kind"], reference["position"]))
-                if reference["kind"] == "image":
-                    reference_images.append(name)
-                else:
-                    reference_videos.append({"name": name, "use_audio": bool(reference["use_audio"])})
 
         workflow = build_minimax_h3_workflow(
             generation_mode=mode,
@@ -485,7 +706,12 @@ class VideoWorker:
             aspect_ratio=str(job["aspect_ratio"]),
             seed=int(job["seed"]),
             job_id=job_id,
-            disable_sound=bool(job.get("disable_sound")),
+            disable_sound=bool(job.get("disable_sound")) or (
+                job.get("original_audio_reference") is not None and not job.get("original_audio_guidance")),
+            original_audio_name=(self._audio_guidance_folder(job_id) / "audio.wav").relative_to(COMFY_INPUT_ROOT).as_posix()
+                if job.get("original_audio_guidance") else None,
+            original_audio_reference=job.get("original_audio_reference") if job.get("original_audio_guidance") else None,
+            output_frame_count=job.get("output_frame_count") if job.get("original_audio_guidance") else None,
             template=self.template,
         )
         prompt_id, client_id = await self.submit_prompt(job_id, workflow, first_name, last_name)
@@ -497,8 +723,50 @@ class VideoWorker:
         await self.complete_job(job_id, output)
 
     async def prepare_output(self, job: dict[str, Any], output: dict[str, str]) -> dict[str, str]:
+        if job.get("generation_mode") == "extend":
+            return await self.prepare_extension_output(job, output)
+        if job.get("generation_mode") == "ref2v":
+            output = await self.watermark_reference_output(job, output)
+            if job.get("original_audio_reference") is not None:
+                output = await self.original_audio_output(job, output)
         if str(job.get("output_format") or "video") != "gif":
             return output
+        return await self.convert_gif_output(job, output)
+
+    async def original_audio_output(self, job: dict[str, Any], output: dict) -> dict:
+        source = _safe_local_path(COMFY_OUTPUT_ROOT, output.get("subfolder"), output["filename"])
+        destination = source.with_name(f"{source.stem}.original-audio.mp4")
+        if not (destination.is_file() and destination.stat().st_size):
+            async with self.pool.connection() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("SELECT original_audio FROM video_generation_queue WHERE id=%s", (str(job["id"]),))
+                    row = await cur.fetchone()
+            if not row or not row[0]:
+                raise RuntimeError("The original soundtrack is missing; the job cannot use generated audio instead.")
+            await self.update_progress(str(job["id"]), 98)
+            await asyncio.to_thread(replace_generated_audio, source, destination, bytes(row[0]))
+        source.unlink(missing_ok=True)
+        result = {**output, "filename": destination.name, "has_audio": True}
+        if job.get("original_audio_guidance"):
+            result["frame_count"] = await asyncio.to_thread(verify_guided_output, destination, int(job["output_frame_count"]))
+        return result
+
+    async def watermark_reference_output(self, job: dict[str, Any], output: dict[str, str]) -> dict[str, str]:
+        source = _safe_local_path(COMFY_OUTPUT_ROOT, output.get("subfolder"), output["filename"])
+        destination = source.with_name(f"{source.stem}.watermarked.mp4")
+        # ComfyUI history still points at the raw file after a worker restart.
+        # GIF conversion also removes its MP4, so recognize either finished asset.
+        completed = destination.with_suffix(".gif") if job.get("output_format") == "gif" else destination
+        if job.get("original_audio_reference") is not None:
+            completed = destination.with_name(f"{destination.stem}.original-audio.mp4")
+        if not (completed.is_file() and completed.stat().st_size):
+            if not (destination.is_file() and destination.stat().st_size):
+                await self.update_progress(str(job["id"]), 97)
+                await asyncio.to_thread(watermark_generated_video, source, destination)
+        source.unlink(missing_ok=True)
+        return {**output, "filename": destination.name}
+
+    async def convert_gif_output(self, job: dict[str, Any], output: dict) -> dict:
 
         source_path = _safe_local_path(
             COMFY_OUTPUT_ROOT, output.get("subfolder"), output["filename"]
@@ -549,8 +817,11 @@ class VideoWorker:
     ) -> tuple[str, str]:
         assert self.http is not None
         client_id = str(uuid.uuid4())
+        async with self.pool.connection() as conn:
+            await conn.execute("UPDATE video_generation_queue SET comfy_client_id=%s WHERE id=%s AND generation_mode='extend'", (client_id,job_id))
+            await conn.commit()
         async with self.http.post(
-            f"{COMFY_BASE_URL}/prompt", json={"prompt": workflow, "client_id": client_id}
+            f"{COMFY_BASE_URL}/prompt", json={"prompt": workflow, "client_id": client_id, "extra_data": {"mobians_job_id": job_id}}
         ) as response:
             payload = await response.json(content_type=None)
             if response.status != 200 or not payload.get("prompt_id"):
@@ -575,8 +846,9 @@ class VideoWorker:
     async def _history(self, prompt_id: str) -> dict[str, Any] | None:
         assert self.http is not None
         async with self.http.get(f"{COMFY_BASE_URL}/history/{prompt_id}") as response:
-            if response.status != 200:
+            if response.status == 404:
                 return None
+            response.raise_for_status()
             payload = await response.json(content_type=None)
         entry = payload.get(prompt_id) if isinstance(payload, dict) else None
         return entry if isinstance(entry, dict) else None
@@ -650,14 +922,25 @@ class VideoWorker:
                     SET status = 'completed', progress = 100, completed_at = NOW(),
                         expires_at = NOW() + INTERVAL '24 hours', output_filename = %s,
                         output_subfolder = %s, output_type = %s, output_mime = %s,
-                        first_frame = NULL, last_frame = NULL, error_message = NULL, updated_at = NOW()
+                        first_frame = NULL, last_frame = NULL, original_audio = NULL, error_message = NULL, updated_at = NOW(),
+                        output_frame_count = COALESCE(%s,output_frame_count),
+                        output_has_audio = COALESCE(%s,output_has_audio)
                     WHERE id = %s AND status = 'processing'
                     """,
-                    (output["filename"], output["subfolder"], output["type"], mime, job_id),
+                    (output["filename"], output["subfolder"], output["type"], mime, output.get("frame_count"), output.get("has_audio"), job_id),
                 )
                 await cur.execute("UPDATE video_generation_references SET media = NULL WHERE job_id = %s", (job_id,))
             await conn.commit()
         logger.info("Video job %s completed: %s", job_id, output["filename"])
+        try:
+            await asyncio.to_thread(self.cleanup_audio_guidance, job_id)
+        except (OSError, ValueError) as exc:
+            logger.warning("Audio guidance cleanup deferred for %s: %s", job_id, exc)
+        if output.get("frame_count") is not None:
+            try:
+                await asyncio.to_thread(self.cleanup_extension_files, job_id)
+            except OSError as exc:
+                logger.warning("Extension scratch cleanup deferred for %s: %s", job_id, exc)
 
     async def fail_job(self, job_id: str | None, error: str) -> None:
         if not job_id:
@@ -668,7 +951,7 @@ class VideoWorker:
                     """
                     UPDATE video_generation_queue
                     SET status = 'failed', completed_at = NOW(), expires_at = NOW() + INTERVAL '24 hours',
-                        first_frame = NULL, last_frame = NULL, error_message = %s, updated_at = NOW()
+                        first_frame = NULL, last_frame = NULL, original_audio = NULL, error_message = %s, updated_at = NOW()
                     WHERE id = %s AND status IN ('pending', 'processing')
                     """,
                     (error[:1000], job_id),
@@ -679,13 +962,13 @@ class VideoWorker:
                         (job_id, f"Video generation failed: {error[:400]}"),
                     )
                     await cur.execute("UPDATE video_generation_references SET media = NULL WHERE job_id = %s", (job_id,))
+                    await cur.execute("UPDATE video_generation_extensions SET source_media=NULL WHERE job_id=%s", (job_id,))
             await conn.commit()
 
     async def _comfy_queue_prompt_ids(self) -> set[str]:
         assert self.http is not None
         async with self.http.get(f"{COMFY_BASE_URL}/queue") as response:
-            if response.status != 200:
-                return set()
+            response.raise_for_status()
             payload = await response.json(content_type=None)
         ids: set[str] = set()
         for key in ("queue_running", "queue_pending"):
@@ -693,6 +976,43 @@ class VideoWorker:
                 if isinstance(entry, list) and len(entry) > 1:
                     ids.add(str(entry[1]))
         return ids
+
+    async def recover_extension_submission(self, job: dict) -> tuple[str | None, dict | None]:
+        """Find an accepted prompt after its HTTP acknowledgement was lost."""
+        assert self.http is not None
+        job_id = str(job["id"])
+        folder = self._extension_output_folder(job_id)
+        for filename in (["complete.gif", "complete.mp4"] if job.get("output_format") == "gif" else ["complete.mp4"]):
+            if (folder / filename).is_file():
+                return None, dict(filename=filename,subfolder=folder.relative_to(COMFY_OUTPUT_ROOT).as_posix(),type="output")
+        def matches(entry: Any) -> bool:
+            if not isinstance(entry, list) or len(entry) < 4:
+                return False
+            extra = entry[3] if isinstance(entry[3], dict) else {}
+            return extra.get("mobians_job_id") == job_id or (job.get("comfy_client_id") and extra.get("client_id") == job["comfy_client_id"])
+        async with self.http.get(f"{COMFY_BASE_URL}/queue") as response:
+            response.raise_for_status()
+            queue = await response.json()
+        for key in ("queue_running", "queue_pending"):
+            for entry in queue.get(key, []):
+                if matches(entry):
+                    return str(entry[1]), None
+        async with self.http.get(f"{COMFY_BASE_URL}/history", params={"max_items": 200}) as response:
+            response.raise_for_status()
+            histories = await response.json()
+        for prompt_id, history in histories.items():
+            if matches(history.get("prompt")):
+                return str(prompt_id), _video_output(history)
+        # A ComfyUI restart can clear history after it has saved the output.
+        extension = await self.extension_inputs(job_id)
+        for path in sorted(folder.glob("raw*.mp4"), reverse=True) if folder.exists() else []:
+            try:
+                info = await asyncio.to_thread(probe_extension_media, path, validate_source=False)
+                if info.frames == extension["context_frame_count"] + extension["added_frame_count"]:
+                    return None, dict(filename=path.name,subfolder=folder.relative_to(COMFY_OUTPUT_ROOT).as_posix(),type="output")
+            except (OSError, ValueError):
+                continue
+        return None, None
 
     async def reconcile_processing_jobs(self, *, skip_health_check: bool = False) -> None:
         if not skip_health_check:
@@ -709,43 +1029,64 @@ class VideoWorker:
         queued_ids = await self._comfy_queue_prompt_ids()
         for job in jobs:
             job_id = str(job["id"])
-            prompt_id = str(job.get("comfy_prompt_id") or "")
-            if prompt_id:
-                history = await self._history(prompt_id)
-                output = _video_output(history) if history else None
-                if output:
-                    output = await self.prepare_output(job, output)
-                    await self.complete_job(job_id, output)
-                    continue
-                if prompt_id in queued_ids:
-                    self.current_job_id = job_id
-                    try:
+            self.current_job_id = job_id
+            try:
+                prompt_id = str(job.get("comfy_prompt_id") or "")
+                if job.get("generation_mode") == "extend" and not prompt_id and job.get("comfy_client_id"):
+                    recovered_id, output = await self.recover_extension_submission(job)
+                    if recovered_id:
+                        prompt_id = recovered_id
+                        queued_ids.add(prompt_id)
+                        async with self.pool.connection() as conn:
+                            await conn.execute("UPDATE video_generation_queue SET comfy_prompt_id=%s WHERE id=%s AND status='processing'", (prompt_id,job_id))
+                            await conn.commit()
+                    if output:
+                        await self.complete_job(job_id, await self.prepare_output(job, output))
+                        continue
+                    if not prompt_id:
+                        started = job.get("started_at") or _utcnow()
+                        if (_utcnow()-started).total_seconds() < 120:
+                            await self._publish_heartbeat("processing", "Recovering extension submission")
+                            continue
+                        await self.fail_job(job_id, "The interrupted extension submission could not be confirmed")
+                        continue
+                if prompt_id:
+                    history = await self._history(prompt_id)
+                    output = _video_output(history) if history else None
+                    if output:
+                        await self.complete_job(job_id, await self.prepare_output(job, output))
+                        continue
+                    if job.get("generation_mode") == "extend" and prompt_id not in queued_ids:
+                        _, saved_output = await self.recover_extension_submission(job)
+                        if saved_output:
+                            await self.complete_job(job_id, await self.prepare_output(job, saved_output))
+                            continue
+                    if prompt_id in queued_ids:
                         history = await self.wait_for_prompt(job_id, prompt_id, job.get("comfy_client_id"))
                         output = _video_output(history)
                         if output:
-                            output = await self.prepare_output(job, output)
-                            await self.complete_job(job_id, output)
+                            await self.complete_job(job_id, await self.prepare_output(job, output))
                             continue
-                    except Exception as exc:
-                        await self.fail_job(job_id, f"Could not recover interrupted job: {exc}")
-                    finally:
-                        self.current_job_id = None
+                    await self.fail_job(job_id, "Interrupted job could not be found in ComfyUI queue or history")
                     continue
-                await self.fail_job(job_id, "Interrupted job could not be found in ComfyUI queue or history")
-            elif job.get("first_frame") or (job.get("generation_mode") == "ref2v" and any(ref.get("media") for ref in await self.reference_inputs(job_id))):
-                async with self.pool.connection() as conn:
-                    async with conn.cursor() as cur:
-                        await cur.execute(
-                            """
-                            UPDATE video_generation_queue
-                            SET status = 'pending', started_at = NULL, progress = 0, updated_at = NOW()
-                            WHERE id = %s AND status = 'processing'
-                            """,
-                            (job_id,),
-                        )
-                    await conn.commit()
-            else:
-                await self.fail_job(job_id, "Interrupted job has no recoverable frame data")
+                recoverable = bool(job.get("first_frame"))
+                if job.get("generation_mode") == "ref2v":
+                    recoverable = any(ref.get("media") for ref in await self.reference_inputs(job_id))
+                elif job.get("generation_mode") == "extend":
+                    extension = await self.extension_inputs(job_id)
+                    recoverable = bool(extension.get("source_media") or extension.get("source_job_id") or extension.get("source_input_name"))
+                if recoverable:
+                    async with self.pool.connection() as conn:
+                        await conn.execute("UPDATE video_generation_queue SET status='pending',started_at=NULL,progress=0,updated_at=NOW() WHERE id=%s AND status='processing'", (job_id,))
+                        await conn.commit()
+                else:
+                    await self.fail_job(job_id, "Interrupted job has no recoverable input data")
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                raise
+            except Exception as exc:
+                await self.fail_job(job_id, f"Could not recover interrupted job: {exc}")
+            finally:
+                self.current_job_id = None
 
     async def cleanup_loop(self) -> None:
         while not self.stop_event.is_set():
@@ -768,7 +1109,18 @@ class VideoWorker:
                 jobs = [dict(row) for row in await cur.fetchall()]
                 for job in jobs:
                     try:
-                        if job.get("output_filename"):
+                        await asyncio.to_thread(self.cleanup_audio_guidance, str(job["id"]))
+                        # The selection above locks the source row; use a fresh
+                        # statement to see children committed while it was being
+                        # selected. This closes the booking/expiration race.
+                        await cur.execute("""SELECT EXISTS (
+                            SELECT 1 FROM video_generation_extensions e JOIN video_generation_queue child ON child.id=e.job_id
+                            WHERE e.source_job_id=%s AND child.status IN ('pending','processing')) AS in_use""", (job["id"],))
+                        if (await cur.fetchone())["in_use"]:
+                            continue
+                        if job.get("generation_mode") == "extend":
+                            await asyncio.to_thread(self.cleanup_extension_files, str(job["id"]), expired=True)
+                        elif job.get("output_filename"):
                             output = _safe_local_path(
                                 COMFY_OUTPUT_ROOT, job.get("output_subfolder"), str(job["output_filename"])
                             )
@@ -780,10 +1132,11 @@ class VideoWorker:
                                 input_path = _safe_local_path(COMFY_INPUT_ROOT, None, str(input_name))
                                 input_path.unlink(missing_ok=True)
                         await cur.execute("DELETE FROM video_generation_references WHERE job_id = %s", (job["id"],))
+                        await cur.execute("UPDATE video_generation_extensions SET source_media=NULL,source_input_name=NULL WHERE job_id=%s", (job["id"],))
                         await cur.execute(
                             """
                             UPDATE video_generation_queue
-                            SET status = 'expired', first_frame = NULL, last_frame = NULL,
+                            SET status = 'expired', first_frame = NULL, last_frame = NULL, original_audio = NULL,
                                 first_frame_thumbnail = NULL, last_frame_thumbnail = NULL,
                                 output_filename = NULL, output_subfolder = NULL, updated_at = NOW()
                             WHERE id = %s

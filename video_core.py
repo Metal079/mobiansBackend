@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import io
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -10,19 +11,27 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 
 
+# Existing 5-15s prices were scaled by 70/80 and rounded up to ten credits.
 VIDEO_PRICES: dict[int, int] = {
-    5: 80,
-    6: 120,
-    7: 150,
-    8: 180,
-    9: 210,
-    10: 240,
-    11: 270,
-    12: 300,
-    13: 330,
-    14: 360,
-    15: 400,
+    5: 70,
+    6: 110,
+    7: 140,
+    8: 160,
+    9: 190,
+    10: 210,
+    11: 240,
+    12: 270,
+    13: 290,
+    14: 320,
+    15: 350,
+    # September 14 runtime benchmarks, anchored to the existing 15s price.
+    16: 410,
+    17: 420,
+    18: 470,
+    19: 490,
+    20: 520,
 }
+REF2V_PRICES: dict[int, int] = {3: 50, 4: 60, **VIDEO_PRICES}
 VIDEO_ASPECTS: dict[str, dict[str, Any]] = {
     "square": {"width": 640, "height": 640, "comfy_value": "1:1 (Square)"},
     "landscape": {"width": 768, "height": 512, "comfy_value": "3:2 (Photo)"},
@@ -38,7 +47,9 @@ VIDEO_MAX_REFERENCE_VIDEOS = 3
 VIDEO_MAX_REFERENCE_VIDEO_BYTES = 50 * 1024 * 1024
 VIDEO_MAX_REFERENCE_TOTAL_BYTES = 150 * 1024 * 1024
 VIDEO_REFERENCE_MIN_SECONDS = 0.25
-VIDEO_REFERENCE_MAX_SECONDS = 15
+VIDEO_REFERENCE_MAX_SECONDS = 20
+# A generated 20s clip has 481 frames at 24 fps (20.042s).
+VIDEO_REFERENCE_DURATION_TOLERANCE_SECONDS = 0.05
 
 WORKFLOW_PATH = Path(__file__).resolve().parent / "video_workflows" / "minimax_h3_hybrid_api.json"
 WATERMARK_FONT_PATH = Path(__file__).resolve().parent / "fonts" / "Roboto-Medium.ttf"
@@ -48,6 +59,27 @@ WATERMARK_OPACITY = 128
 
 class VideoInputError(ValueError):
     pass
+
+
+def h3_video_frames(seconds: float) -> int:
+    """Round up to H3's 17n+5 grid, within the Ref2V 3–20s output range."""
+    if not math.isfinite(seconds) or not 0 < seconds <= VIDEO_REFERENCE_MAX_SECONDS + VIDEO_REFERENCE_DURATION_TOLERANCE_SECONDS:
+        raise VideoInputError("The source duration is outside the supported range.")
+    # Match the native duration expression. Rounding to a 24 fps frame also
+    # prevents 2-decimal container metadata (e.g. 5.17s) adding a whole grid block.
+    frames = max(73, math.floor(seconds * 24 + 0.5))
+    return min(481, frames + (5 - frames % 17) % 17)
+
+
+def duration_for_frames(frames: int) -> int:
+    """Use the cheapest existing duration tier that covers the matched output."""
+    return next(seconds for seconds in REF2V_PRICES if h3_video_frames(seconds) >= frames)
+
+
+def h3_audio_steps(frames: int) -> int:
+    if isinstance(frames, bool) or not isinstance(frames, int) or not 73 <= frames <= 481 or frames % 17 != 5:
+        raise VideoInputError("Invalid H3 output frame count.")
+    return round(frames * 40 / 24)
 
 
 @dataclass(frozen=True)
@@ -60,18 +92,23 @@ class NormalizedVideoFrame:
     height: int
 
 
-def price_for_duration(duration_seconds: int) -> int:
+def price_for_duration(duration_seconds: int, generation_mode: str = "fl2v") -> int:
+    if generation_mode not in {"fl2v", "ref2v"}:
+        raise VideoInputError("Generation mode must be fl2v or ref2v.")
+    prices = REF2V_PRICES if generation_mode == "ref2v" else VIDEO_PRICES
+    minimum = min(prices)
+    message = f"Duration must be a whole number from {minimum} through 20 seconds."
     if isinstance(duration_seconds, bool):
-        raise VideoInputError("Duration must be a whole number from 5 through 15 seconds.")
+        raise VideoInputError(message)
     try:
         normalized = int(duration_seconds)
         if isinstance(duration_seconds, float) and not duration_seconds.is_integer():
             raise ValueError
         if isinstance(duration_seconds, str) and duration_seconds.strip() != str(normalized):
             raise ValueError
-        return VIDEO_PRICES[normalized]
+        return prices[normalized]
     except (KeyError, TypeError, ValueError) as exc:
-        raise VideoInputError("Duration must be a whole number from 5 through 15 seconds.") from exc
+        raise VideoInputError(message) from exc
 
 
 def aspect_settings(aspect_ratio: str) -> dict[str, Any]:
@@ -146,14 +183,19 @@ def video_frame_needs_watermark(source: str | None) -> bool:
 def watermark_video_frame(frame: NormalizedVideoFrame) -> NormalizedVideoFrame:
     with Image.open(io.BytesIO(frame.image_bytes)) as source:
         image = source.convert("RGBA")
+    return _encode_video_frame(Image.alpha_composite(image, video_watermark_layer(image.size)))
 
-    font_size = max(int(image.width * 0.05), 10)
+
+def video_watermark_layer(size: tuple[int, int]) -> Image.Image:
+    """Shared watermark artwork for uploaded frames and finished reference videos."""
+    width, height = size
+    font_size = max(int(width * 0.05), 10)
     font = ImageFont.truetype(str(WATERMARK_FONT_PATH), font_size)
-    margin_x = int(image.width * 0.02)
-    margin_y = int(image.height * 0.01)
+    margin_x = int(width * 0.02)
+    margin_y = int(height * 0.01)
     stroke_width = max(2, int(font_size / 20))
 
-    watermark = Image.new("RGBA", image.size, (255, 255, 255, 0))
+    watermark = Image.new("RGBA", size, (255, 255, 255, 0))
     draw = ImageDraw.Draw(watermark)
     draw.text(
         (margin_x, margin_y),
@@ -163,7 +205,7 @@ def watermark_video_frame(frame: NormalizedVideoFrame) -> NormalizedVideoFrame:
         stroke_width=stroke_width,
         stroke_fill=(0, 0, 0, WATERMARK_OPACITY),
     )
-    return _encode_video_frame(Image.alpha_composite(image, watermark))
+    return watermark
 
 
 def load_workflow_template(path: Path = WORKFLOW_PATH) -> dict[str, Any]:
@@ -202,9 +244,12 @@ def build_minimax_h3_workflow(
     generation_mode: str = "fl2v",
     reference_images: list[str] | None = None,
     reference_videos: list[dict[str, Any]] | None = None,
+    original_audio_name: str | None = None,
+    original_audio_reference: int | None = None,
+    output_frame_count: int | None = None,
     template: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    price_for_duration(duration_seconds)
+    price_for_duration(duration_seconds, generation_mode)
     aspect = aspect_settings(aspect_ratio)
     prompt, audio_prompt = normalize_prompt(prompt, audio_prompt)
     images, videos = reference_images or [], reference_videos or []
@@ -249,6 +294,30 @@ def build_minimax_h3_workflow(
     # Preserve the website's exact existing presets and its displayed metadata.
     conditioning_inputs["width"] = aspect["width"]
     conditioning_inputs["height"] = aspect["height"]
+    if original_audio_name is not None:
+        if (generation_mode != "ref2v" or disable_sound or original_audio_reference is None
+                or isinstance(original_audio_reference, bool)
+                or not 0 <= original_audio_reference < len(videos)):
+            raise VideoInputError("Audio guidance requires a selected reference video and sound enabled.")
+        frames = output_frame_count if output_frame_count is not None else h3_video_frames(duration_seconds)
+        steps = h3_audio_steps(frames)
+        if frames > h3_video_frames(duration_seconds):
+            raise VideoInputError("Audio guidance exceeds the selected duration tier.")
+        conditioning_inputs["length"] = frames
+        # Use the exact same prepared waveform for paired reference conditioning
+        # and the protected target, retaining the combined method's two paths.
+        conditioning_inputs[f"ref_video_audios.ref_video_audio_{original_audio_reference}"] = ["801", 0]
+        workflow.update({
+            "801": {"class_type": "LoadAudio", "inputs": {"audio": original_audio_name}},
+            "802": {"class_type": "VAEEncodeAudio", "inputs": {"audio": ["801", 0], "vae": ["120", 0]}},
+            "806": {"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["802", 0], "mask": ["807", 0]}},
+            "807": {"class_type": "SolidMask", "inputs": {"value": 0.0, "width": steps, "height": 2}},
+            # This native utility explicitly supports H3's nested AV latents.
+            "808": {"class_type": "LTXVConcatAVLatent", "inputs": {"video_latent": [conditioning_id, 1], "audio_latent": ["806", 0]}},
+        })
+        workflow["125"]["inputs"]["latent_image"] = ["808", 0]
+    elif original_audio_reference is not None or output_frame_count is not None:
+        raise VideoInputError("The prepared original audio is required for audio guidance.")
     if disable_sound:
         workflow["130"]["inputs"].pop("audio", None)
     workflow["92"]["inputs"]["filename_prefix"] = f"video/MiniMax_H3/{job_id}"

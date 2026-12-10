@@ -1,4 +1,6 @@
 import io
+import asyncio
+import json
 import base64
 import logging
 import random
@@ -31,9 +33,10 @@ font = ImageFont.truetype(font_file_path, 25)
 #         return image
 
 
-async def add_image_metadata(image, request_data, lossy_image=False):
+def prepare_image_metadata(image, request_data, lossy_image=False):
     img_io = io.BytesIO()
-    image_with_watermark = await add_watermark(image)
+    # Stamp every final image; editing models can erase a watermark in their source image.
+    image_with_watermark = _add_watermark_sync(image)
 
     metadata = PngImagePlugin.PngInfo()
     metadata_dict = {
@@ -52,8 +55,10 @@ async def add_image_metadata(image, request_data, lossy_image=False):
         metadata_dict["seed"] = str(request_data['seed'])
         metadata_dict["cfg"] = str(request_data['guidance_scale'])
         metadata_dict["job_type"] = request_data['job_type']
+        if request_data.get('edit_provenance'):
+            metadata_dict['edit_provenance'] = json.dumps(request_data['edit_provenance'])
         metadata_dict["loras"] = []
-        for lora in request_data['loras']:
+        for lora in (request_data.get('loras') or []):
             metadata_dict["loras"].append(lora['name'] + " - " + lora['version'] + " - " + 'strength: ' + str(lora['strength']))
 
         # Convert list to string
@@ -81,35 +86,47 @@ async def add_image_metadata(image, request_data, lossy_image=False):
     for key, value in metadata_dict.items():
         metadata.add_text(key, value)
 
-    if lossy_image:
-        image_with_watermark.save(img_io, format="webp", quality=95, lossless=False, pnginfo=metadata)
-    else:
-        image_with_watermark.save(img_io, format="PNG", pnginfo=metadata)
-    img_io.seek(0)
-    base64_image = base64.b64encode(img_io.getvalue()).decode("utf-8")
-    return base64_image
+    try:
+        if lossy_image:
+            image_with_watermark.save(img_io, format="webp", quality=95, lossless=False, pnginfo=metadata)
+        else:
+            image_with_watermark.save(img_io, format="PNG", pnginfo=metadata)
+        return img_io.getvalue()
+    finally:
+        image_with_watermark.close()
+        img_io.close()
+
+
+async def add_image_metadata(image, request_data, lossy_image=False):
+    data = await asyncio.to_thread(prepare_image_metadata, image, request_data, lossy_image)
+    return base64.b64encode(data).decode("utf-8")
 
 
 async def add_watermark(image):
-    # Calculate image dimensions
-    image_width, image_height = image.size
-    
+    return await asyncio.to_thread(_add_watermark_sync, image)
+
+
+def _watermark_layer(size):
+    """The site's mark for a picture of this size, on a transparent layer of its own. _add_watermark_sync puts it on
+    a picture; image_edit.without_mark computes it away again, which needs the very same layer."""
+    image_width, image_height = size
+
     # Calculate font size as a percentage of image width
     font_size = int(image_width * 0.05)  # 5% of the image width
     font_size = max(font_size, 10)  # Ensure a minimum font size
     font = ImageFont.truetype(font_file_path, font_size)
-    
+
     # Create a new watermark layer
-    watermark = Image.new("RGBA", image.size, (255, 255, 255, 0))
+    watermark = Image.new("RGBA", size, (255, 255, 255, 0))
     draw = ImageDraw.Draw(watermark)
-    
+
     # Calculate position margins as a percentage of image dimensions
     margin_x = int(image_width * 0.02)  # 1% margin from the left
     margin_y = int(image_height * 0.01)  # 1% margin from the top
-    
+
     # Adjust stroke width based on font size
     stroke_width = max(2, int(font_size / 20))
-    
+
     # Draw text with stroke for better visibility
     for dx in range(-stroke_width, stroke_width + 1):
         for dy in range(-stroke_width, stroke_width + 1):
@@ -119,7 +136,7 @@ async def add_watermark(image):
                 font=font,
                 fill=(0, 0, 0, opacity)
             )
-    
+
     # Draw the main watermark text
     draw.text(
         (margin_x, margin_y),
@@ -127,9 +144,12 @@ async def add_watermark(image):
         font=font,
         fill=(255, 255, 255, opacity)
     )
-    
+    return watermark
+
+
+def _add_watermark_sync(image):
     # Combine the watermark with the original image
-    image_with_watermark = Image.alpha_composite(image.convert("RGBA"), watermark)
+    image_with_watermark = Image.alpha_composite(image.convert("RGBA"), _watermark_layer(image.size))
     return image_with_watermark
 
 

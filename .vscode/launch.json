@@ -23,7 +23,8 @@
             "jinja": true,
             "justMyCode": true,
             "env": {
-                "PYDEVD_DISABLE_FILE_VALIDATION": "1"
+                "PYDEVD_DISABLE_FILE_VALIDATION": "1",
+                "IMAGE_EDIT_EVALUATION_MODELS": "MiniMax-H3-Image,P-H3-Image"
             }
         }
     ]

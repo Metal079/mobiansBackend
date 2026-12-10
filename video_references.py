@@ -13,7 +13,7 @@ from PIL import Image
 
 from video_core import (
     VIDEO_MAX_REFERENCE_VIDEO_BYTES, VIDEO_REFERENCE_MIN_SECONDS,
-    VIDEO_REFERENCE_MAX_SECONDS, NormalizedVideoFrame, VideoInputError,
+    VIDEO_REFERENCE_MAX_SECONDS, VIDEO_REFERENCE_DURATION_TOLERANCE_SECONDS, NormalizedVideoFrame, VideoInputError,
     normalize_video_frame,
 )
 
@@ -62,8 +62,9 @@ def normalize_reference_video(data: bytes, use_audio: bool) -> NormalizedReferen
                 metadata = next(reader)
                 width, height = metadata["size"]
                 duration = float(metadata.get("duration") or 0)
-                if not math.isfinite(duration) or not VIDEO_REFERENCE_MIN_SECONDS <= duration <= VIDEO_REFERENCE_MAX_SECONDS:
-                    raise VideoInputError("Reference videos must be between 0.25 and 15 seconds long.")
+                max_duration = VIDEO_REFERENCE_MAX_SECONDS + VIDEO_REFERENCE_DURATION_TOLERANCE_SECONDS
+                if not math.isfinite(duration) or not VIDEO_REFERENCE_MIN_SECONDS <= duration <= max_duration:
+                    raise VideoInputError(f"Reference videos must be between {VIDEO_REFERENCE_MIN_SECONDS:g} and {VIDEO_REFERENCE_MAX_SECONDS:g} seconds long.")
                 if width < 64 or height < 64 or width * height > 8_294_400:
                     raise VideoInputError("Reference videos must be at least 64 pixels per side and no larger than 4K.")
                 frame = next(reader)
@@ -80,7 +81,7 @@ def normalize_reference_video(data: bytes, use_audio: bool) -> NormalizedReferen
                        "force_original_aspect_ratio=decrease:force_divisible_by=2")
             command = [imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-y", "-v", "error", "-xerror",
                        "-protocol_whitelist", "file,pipe", "-i", str(source), "-map", "0:v:0",
-                       "-vf", filters, "-t", "15", "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p"]
+                       "-vf", filters, "-t", str(max_duration), "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p"]
             # imageio's metadata includes an audio codec only when an audio stream exists.
             has_audio = bool(metadata.get("audio_codec"))
             if use_audio and has_audio:

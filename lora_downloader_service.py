@@ -31,6 +31,7 @@ from logging.handlers import RotatingFileHandler
 from datetime import datetime
 from typing import Optional, Dict, Any, List
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 import aiohttp
 import certifi
@@ -67,6 +68,12 @@ DSN = f"host={DBHOST} dbname='{DBNAME}' user={DBUSER} password={DBPASS}"
 # Retry configuration
 MAX_RETRIES = 3
 RETRY_BASE_DELAY = 2  # seconds
+DOWNLOAD_NO_PROGRESS_SECONDS = 30
+DOWNLOAD_PROGRESS_LOG_SECONDS = 30
+DOWNLOAD_SPEED_WINDOW_SECONDS = 30
+DOWNLOAD_MIN_BYTES_PER_SECOND = 1024 * 1024
+DOWNLOAD_ATTEMPT_SECONDS = 120
+DOWNLOAD_MAX_SECONDS = 300
 
 # CivitAI suppresses some public minor-character models from the model-detail
 # endpoint even though their published version endpoint remains available.
@@ -129,7 +136,7 @@ async def update_suggestion_status(
     error_message: Optional[str] = None
 ):
     """Update a lora_suggestion's status and last_updated_date."""
-    try:
+    async def write_status():
         async with db_pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute("""
@@ -143,8 +150,41 @@ async def update_suggestion_status(
                     'error_message': error_message,
                     'version_id': version_id
                 })
-    except Exception as e:
-        logger.error(f"Failed to update suggestion status: {e}")
+    # Failed writes must reach the caller instead of leaving a row downloading.
+    await retry_with_backoff(write_status)
+
+
+def create_database_pool():
+    """Validate connections at checkout after potentially long file transfers."""
+    return psycopg_pool.AsyncConnectionPool(
+        DSN,
+        min_size=2,
+        max_size=5,
+        timeout=30,
+        max_lifetime=3600,
+        max_idle=300,
+        check=psycopg_pool.AsyncConnectionPool.check_connection,
+        open=False,
+    )
+
+
+async def recover_interrupted_downloads():
+    """Requeue unfinished rows when this single download loop is between cycles."""
+    async def requeue():
+        async with db_pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute("""
+                    UPDATE lora_suggestions
+                    SET status = 'approved', error_message = NULL,
+                        last_updated_date = NOW()
+                    WHERE status = 'downloading'
+                    RETURNING version_id
+                """)
+                return await cur.fetchall()
+
+    recovered = await retry_with_backoff(requeue)
+    if recovered:
+        logger.warning("Requeued interrupted downloads: %s", [row[0] for row in recovered])
 
 
 # ============================================
@@ -204,12 +244,13 @@ async def retry_with_backoff(func, *args, max_retries=MAX_RETRIES, **kwargs):
             return await func(*args, **kwargs)
         except Exception as e:
             last_exception = e
+            detail = str(e) or type(e).__name__
             if attempt < max_retries - 1:
                 delay = RETRY_BASE_DELAY * (2 ** attempt)
-                logger.warning(f"Attempt {attempt + 1} failed: {e}. Retrying in {delay}s...")
+                logger.warning(f"Attempt {attempt + 1} failed: {detail}. Retrying in {delay}s...")
                 await asyncio.sleep(delay)
             else:
-                logger.error(f"All {max_retries} attempts failed: {e}")
+                logger.error(f"All {max_retries} attempts failed: {detail}")
     
     raise last_exception
 
@@ -384,51 +425,202 @@ def select_preferred_preview_url(images: Any) -> Optional[str]:
     return None
 
 
+# Prefix shared with backend.py, which clears the note once an admin uploads a preview.
+MISSING_PREVIEW_NOTE_PREFIX = "Needs a preview image"
+
+
+def missing_preview_note(images: Any) -> str:
+    """Download History note for a LoRA saved without a preview image."""
+    if isinstance(images, list) and any(isinstance(item, dict) and item.get("url") for item in images):
+        return f"{MISSING_PREVIEW_NOTE_PREFIX}: CivitAI only provided video/GIF previews"
+    return f"{MISSING_PREVIEW_NOTE_PREFIX}: CivitAI provided none for this version"
+
+
+def file_matches_hash(file_path: str, expected_hash: Optional[str]) -> bool:
+    """Only reuse an existing file when its complete content can be verified."""
+    if not expected_hash:
+        return False
+    try:
+        sha256 = hashlib.sha256()
+        with open(file_path, 'rb') as file:
+            for chunk in iter(lambda: file.read(1024 * 1024), b''):
+                sha256.update(chunk)
+        return sha256.hexdigest().upper() == expected_hash.upper()
+    except OSError:
+        return False
+
+
+class DownloadRetryableError(RuntimeError):
+    """An interrupted or unhealthy transfer which can use another connection."""
+
+
+class DownloadIntegrityError(DownloadRetryableError):
+    """Unusable partial data: discard it before retrying from the beginning."""
+
+
 async def download_file_async(url: str, file_path: str, expected_hash: Optional[str] = None) -> bool:
-    """
-    Download file asynchronously with streaming.
-    Returns True if successful, False otherwise.
-    """
-    # Add API key to URL
-    download_url = f"{url}?token={CIVITAI_API_KEY}"
+    """Bound all attempts together so one file cannot monopolize the queue."""
+    deadline = asyncio.timeout(DOWNLOAD_MAX_SECONDS)
+    try:
+        async with deadline:
+            for attempt in range(MAX_RETRIES):
+                try:
+                    return await _download_file_attempt(url, file_path, expected_hash)
+                except (aiohttp.ClientError, asyncio.TimeoutError, DownloadRetryableError) as exc:
+                    if attempt == MAX_RETRIES - 1:
+                        raise
+                    delay = RETRY_BASE_DELAY * (2 ** attempt)
+                    logger.warning(
+                        "Download attempt %s failed: %s. Reconnecting in %ss; keeping resumable data.",
+                        attempt + 1, str(exc) or type(exc).__name__, delay,
+                    )
+                    await asyncio.sleep(delay)
+    except asyncio.TimeoutError as exc:
+        if not deadline.expired():
+            raise DownloadRetryableError("Download timed out after all connection attempts") from exc
+        raise RuntimeError(
+            f"Download exceeded the {DOWNLOAD_MAX_SECONDS:g}s limit across all attempts; "
+            "retained partial data for a later retry"
+        ) from exc
+
+
+async def _download_file_attempt(url: str, file_path: str, expected_hash: Optional[str]) -> bool:
+    """Stream one attempt; resume only data protected by an expected SHA256."""
+    # Keep CivitAI's download URL intact. It can already contain a ``fileId``
+    # query parameter, so blindly appending ``?token=...`` corrupts that value.
+    # CivitAI supports and prefers bearer authentication for API requests.
+    headers = {
+        "Accept": "application/octet-stream",
+        "User-Agent": "Mobians-LoRA-Downloader/1.0",
+        "Accept-Encoding": "identity",
+    }
+    if CIVITAI_API_KEY:
+        headers["Authorization"] = f"Bearer {CIVITAI_API_KEY}"
     
     # Create directory if needed
     os.makedirs(os.path.dirname(file_path), exist_ok=True)
+    partial_path = file_path + '.part'
+    resume_offset = os.path.getsize(partial_path) if expected_hash and os.path.exists(partial_path) else 0
+    if resume_offset:
+        if await asyncio.to_thread(file_matches_hash, partial_path, expected_hash):
+            os.replace(partial_path, file_path)
+            logger.info("Recovered complete hash-verified staging file: %s", os.path.basename(file_path))
+            return True
+        headers['Range'] = f'bytes={resume_offset}-'
+    timeout = aiohttp.ClientTimeout(
+        total=DOWNLOAD_ATTEMPT_SECONDS, connect=30, sock_connect=30,
+        sock_read=DOWNLOAD_NO_PROGRESS_SECONDS,
+    )
     
     try:
-        async with http_session.get(download_url) as response:
-            if response.status != 200:
-                logger.error(f"Download failed: HTTP {response.status}")
-                return False
+        async with http_session.get(url, headers=headers, timeout=timeout) as response:
+            response_headers = getattr(response, 'headers', {})
+            if response.status == 416 and resume_offset:
+                raise DownloadIntegrityError("Server rejected the saved byte range; restarting this file")
+            if response.status not in (200, 206):
+                response_body = (await response.text(errors="replace")).strip()
+                detail = f": {response_body[:500]}" if response_body else ""
+                error = f"CivitAI download returned HTTP {response.status}{detail}"
+                if response.status in (408, 429) or response.status >= 500:
+                    raise DownloadRetryableError(error)
+                raise RuntimeError(error)
+
+            body_length = response_headers.get('Content-Length')
+            expected_total = int(body_length) if body_length is not None else None
+            if response.status == 206:
+                match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', response_headers.get('Content-Range', ''))
+                if not match:
+                    raise DownloadIntegrityError("Missing or invalid Content-Range for resumed download")
+                start, end, expected_total = map(int, match.groups())
+                if start != resume_offset or end < start or end >= expected_total:
+                    raise DownloadIntegrityError("Server returned the wrong byte range; restarting this file")
+                if body_length is not None and int(body_length) != end - start + 1:
+                    raise DownloadIntegrityError("Content-Length disagrees with the resumed byte range")
+            elif resume_offset:
+                logger.info("Server ignored Range; restarting %s from byte zero", os.path.basename(file_path))
+                resume_offset = 0
             
-            # Stream to file
-            with open(file_path, 'wb') as f:
-                async for chunk in response.content.iter_chunked(8192):
+            filename = os.path.basename(file_path)
+            logger.info(
+                "Transfer opened: %s; host=%s cache=%s edge=%s bytes=%s resume=%s",
+                filename,
+                urlsplit(str(getattr(response, 'url', url))).hostname,
+                response_headers.get('CF-Cache-Status', 'unknown'),
+                response_headers.get('CF-Ray', 'unknown'),
+                response_headers.get('Content-Length', 'unknown'),
+                resume_offset,
+            )
+
+            # Guard usable file progress independently of socket activity. Some
+            # hung responses remain connected without yielding any file bytes.
+            loop = asyncio.get_running_loop()
+            started = last_report = loop.time()
+            speed_window_started = started
+            speed_window_bytes = 0
+            received = last_report_bytes = 0
+            chunks = response.content.iter_chunked(256 * 1024).__aiter__()
+            with open(partial_path, 'ab' if resume_offset else 'wb') as f:
+                while True:
+                    try:
+                        chunk = await asyncio.wait_for(
+                            anext(chunks), timeout=DOWNLOAD_NO_PROGRESS_SECONDS,
+                        )
+                    except StopAsyncIteration:
+                        break
+                    except asyncio.TimeoutError as exc:
+                        raise DownloadRetryableError(
+                            f"No file data received for {DOWNLOAD_NO_PROGRESS_SECONDS:g}s "
+                            f"after {received} bytes; reconnecting"
+                        ) from exc
                     f.write(chunk)
+                    received += len(chunk)
+                    now = loop.time()
+                    elapsed_window = now - speed_window_started
+                    if elapsed_window >= DOWNLOAD_SPEED_WINDOW_SECONDS:
+                        recent_speed = (received - speed_window_bytes) / elapsed_window
+                        if recent_speed < DOWNLOAD_MIN_BYTES_PER_SECOND:
+                            raise DownloadRetryableError(
+                                f"Transfer too slow: {recent_speed / 1e6:.2f} MB/s over "
+                                f"{elapsed_window:.1f}s (minimum {DOWNLOAD_MIN_BYTES_PER_SECOND / 1e6:.2f} MB/s); "
+                                f"reconnecting at byte {resume_offset + received}"
+                            )
+                        speed_window_started, speed_window_bytes = now, received
+                    if now - last_report >= DOWNLOAD_PROGRESS_LOG_SECONDS:
+                        f.flush()
+                        logger.info(
+                            "Transfer progress: %s; %.1f MB in %.1fs; recent %.2f MB/s",
+                            filename, (resume_offset + received) / 1e6, now - started,
+                            (received - last_report_bytes) / (now - last_report) / 1e6,
+                        )
+                        last_report, last_report_bytes = now, received
+            logger.info(
+                "Transfer finished: %s; %.1f MB in %.1fs",
+                filename, received / 1e6, loop.time() - started,
+            )
+
+        actual_total = os.path.getsize(partial_path)
+        if expected_total is not None and actual_total < expected_total:
+            raise DownloadRetryableError(f"Incomplete download: {actual_total} of {expected_total} bytes")
+        if expected_total is not None and actual_total > expected_total:
+            raise DownloadIntegrityError(f"Downloaded size exceeds expected length: {actual_total} > {expected_total}")
         
         # Verify file hash if provided (SHA256)
         if expected_hash:
-            sha256 = hashlib.sha256()
-            with open(file_path, 'rb') as f:
-                for chunk in iter(lambda: f.read(8192), b''):
-                    sha256.update(chunk)
-            
-            computed_hash = sha256.hexdigest().upper()
-            if computed_hash != expected_hash.upper():
-                logger.error(f"Hash mismatch! Expected: {expected_hash}, Got: {computed_hash}")
-                os.remove(file_path)
-                return False
+            if not await asyncio.to_thread(file_matches_hash, partial_path, expected_hash):
+                raise DownloadIntegrityError(f"Hash mismatch! Expected SHA256: {expected_hash}")
             
             logger.info("File hash verified successfully")
         
+        os.replace(partial_path, file_path)
         return True
         
-    except Exception as e:
-        logger.error(f"Download error: {e}")
-        # Clean up partial file
-        if os.path.exists(file_path):
-            os.remove(file_path)
-        return False
+    except BaseException as exc:
+        # A version's expected SHA256 makes resumed data verifiable. Preserve it
+        # across connection/speed failures and service restarts, but never reuse
+        # a known corrupt file or unverified data without an expected hash.
+        if (not expected_hash or isinstance(exc, DownloadIntegrityError)) and os.path.exists(partial_path):
+            os.remove(partial_path)
+        raise
 
 
 # ============================================
@@ -436,6 +628,11 @@ async def download_file_async(url: str, file_path: str, expected_hash: Optional[
 # ============================================
 
 async def upload_metadata(metadata: Dict[str, Any]) -> Optional[int]:
+    """Retry metadata writes without re-downloading the verified file."""
+    return await retry_with_backoff(_upload_metadata, metadata)
+
+
+async def _upload_metadata(metadata: Dict[str, Any]) -> Optional[int]:
     """Insert or update LoRA metadata in database."""
     try:
         async with db_pool.connection() as conn:
@@ -476,7 +673,8 @@ async def upload_metadata(metadata: Dict[str, Any]) -> Optional[int]:
                     status = %(status)s,
                     trigger_words = %(trigger_words)s,
                     hashes = %(hashes)s,
-                    image_url = %(image_url)s,
+                    -- A re-download without a CivitAI preview keeps the existing one
+                    image_url = COALESCE(%(image_url)s, image_url),
                     file_path = %(file_path)s
                 WHERE id = (
                     SELECT id
@@ -527,6 +725,9 @@ async def process_approved_loras():
     is_downloading = True
     
     try:
+        # This loop owns downloads and its HTTP port is bound before it starts.
+        # No transfer is active here, so recover prior crashes/DB failures.
+        await recover_interrupted_downloads()
         # Get approved suggestions
         async with db_pool.connection() as conn:
             async with conn.cursor() as cur:
@@ -547,6 +748,7 @@ async def process_approved_loras():
         
         for version_id, requestor, suggestion_name, suggestion_version in suggestions:
             lora_display_name = f"{suggestion_name} v{suggestion_version}"
+            processing_stage = "Preparing download"
             
             try:
                 # Mark as downloading
@@ -554,11 +756,13 @@ async def process_approved_loras():
                 logger.info(f"Processing: {lora_display_name} (version_id: {version_id})")
                 
                 # Fetch version details with retry
+                processing_stage = "CivitAI version lookup"
                 lora_version = await retry_with_backoff(fetch_lora_version, str(version_id))
                 if not lora_version:
                     raise Exception(f"Failed to fetch version details for {version_id}")
                 
                 # Fetch main model page
+                processing_stage = "CivitAI model lookup"
                 model_id = lora_version.get('modelId')
                 main_page = await retry_with_backoff(
                     fetch_lora_model,
@@ -569,25 +773,25 @@ async def process_approved_loras():
                     raise Exception(f"Failed to fetch model page for {model_id}")
                 
                 # Filter by base model
+                processing_stage = "LoRA validation"
                 base_model = lora_version.get('baseModel', 'Unknown')
                 if base_model in ['SDXL 1.0', 'SD 2.0', 'Other', 'Unknown']:
                     logger.warning(f"Skipping {lora_display_name}: unsupported base model {base_model}")
                     await update_suggestion_status(version_id, "failed", f"Unsupported base model: {base_model}")
                     continue
                 
-                # Get preview image
+                # Preview image. CivitAI's API returns no images for some models
+                # (e.g. minor-flagged ones) although its website shows them, so a
+                # missing preview no longer blocks the download: the LoRA goes live
+                # with a placeholder and the admin panel lists it as needing one.
                 images = lora_version.get('images', [])
-                if not images:
-                    logger.warning(f"Skipping {lora_display_name}: no preview image")
-                    await update_suggestion_status(version_id, "failed", "No preview image available")
-                    continue
                 image_url = select_preferred_preview_url(images)
-                if not image_url:
-                    logger.warning(f"Skipping {lora_display_name}: no static preview image")
-                    await update_suggestion_status(version_id, "failed", "No static preview image available")
-                    continue
-                
+                preview_note = None if image_url else missing_preview_note(images)
+                if preview_note:
+                    logger.warning(f"{lora_display_name}: {preview_note}")
+
                 # Find safetensors file
+                processing_stage = "File selection"
                 download_url = None
                 hashes = None
                 expected_hash = None
@@ -616,14 +820,13 @@ async def process_approved_loras():
                 file_path = os.path.join(lora_folder, filename)
                 
                 # Check if already exists
-                if os.path.exists(file_path):
-                    logger.info(f"File already exists: {filename}")
+                if await asyncio.to_thread(file_matches_hash, file_path, expected_hash):
+                    logger.info(f"Reusing hash-verified file: {filename}")
                 else:
                     # Download with retry
+                    processing_stage = "File download"
                     logger.info(f"Downloading: {filename}")
-                    success = await retry_with_backoff(
-                        download_file_async, download_url, file_path, expected_hash
-                    )
+                    success = await download_file_async(download_url, file_path, expected_hash)
                     
                     if not success:
                         raise Exception("Download failed after retries")
@@ -631,6 +834,7 @@ async def process_approved_loras():
                     logger.info(f"Downloaded successfully: {filename}")
                 
                 # Build metadata
+                processing_stage = "Metadata update"
                 metadata = {
                     "name": main_page['name'],
                     "version": lora_version['name'],
@@ -654,8 +858,12 @@ async def process_approved_loras():
                 # Upload metadata
                 await upload_metadata(metadata)
                 
-                # Update suggestion status to downloaded
-                await update_suggestion_status(version_id, "downloaded")
+                # Update suggestion status to downloaded (with the missing-preview
+                # note, which the admin panel's Download History shows)
+                if preview_note:
+                    await update_suggestion_status(version_id, "downloaded", preview_note)
+                else:
+                    await update_suggestion_status(version_id, "downloaded")
 
                 # Notify the requesting user that their LoRA is live on-site.
                 # Failures here must never prevent other downloads from proceeding.
@@ -672,7 +880,7 @@ async def process_approved_loras():
                 logger.info(f"Completed: {lora_display_name}")
                 
             except Exception as e:
-                error_msg = str(e)
+                error_msg = f"{processing_stage} failed: {str(e) or type(e).__name__}"
                 logger.error(f"Failed to process {lora_display_name}: {error_msg}")
                 await update_suggestion_status(version_id, "failed", error_msg)
                 # Continue with next LoRA instead of stopping
@@ -717,6 +925,7 @@ async def handle_status(request):
                     SELECT name, version, last_updated_date
                     FROM lora_suggestions
                     WHERE status = 'downloading'
+                    ORDER BY last_updated_date DESC
                     LIMIT 1
                 """)
                 downloading = await cur.fetchone()
@@ -768,7 +977,7 @@ async def handle_status(request):
 async def handle_history(request):
     """Handle download history request - returns recently processed suggestions."""
     try:
-        limit = int(request.query.get('limit', '20'))
+        limit = max(1, min(int(request.query.get('limit', '100')), 500))
         async with db_pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute("""
@@ -822,6 +1031,11 @@ async def main():
     logger.info(f"LoRAs folder: {LORAS_FOLDER}")
     logger.info(f"Check interval: {DOWNLOAD_INTERVAL_SECONDS} seconds")
     logger.info(f"HTTP port: {DOWNLOADER_HTTP_PORT}")
+    logger.info(
+        "Download policy: minimum %.2f MB/s over %ss; no data %ss; attempt %ss; file total %ss; resumable SHA256 downloads",
+        DOWNLOAD_MIN_BYTES_PER_SECOND / 1e6, DOWNLOAD_SPEED_WINDOW_SECONDS,
+        DOWNLOAD_NO_PROGRESS_SECONDS, DOWNLOAD_ATTEMPT_SECONDS, DOWNLOAD_MAX_SECONDS,
+    )
     logger.info("=" * 60)
     
     # Validate configuration
@@ -834,19 +1048,13 @@ async def main():
         return
     
     # Create database pool
-    async with psycopg_pool.AsyncConnectionPool(
-        DSN,
-        min_size=2,
-        max_size=5,
-        timeout=30,
-        max_lifetime=3600,
-        max_idle=300
-    ) as pool:
+    async with create_database_pool() as pool:
         db_pool = pool
         
         # Create HTTP session
-        timeout = aiohttp.ClientTimeout(total=3600)  # 1 hour timeout for large files
-        connector = aiohttp.TCPConnector(ssl=create_http_ssl_context())
+        timeout = aiohttp.ClientTimeout(total=60, connect=30, sock_read=30)
+        # Avoid keeping a problematic origin connection for subsequent files.
+        connector = aiohttp.TCPConnector(ssl=create_http_ssl_context(), force_close=True)
         logger.info(f"Using CA bundle: {certifi.where()}")
         async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
             http_session = session

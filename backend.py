@@ -7,7 +7,7 @@ import gzip
 import hashlib
 from typing import Optional, Dict, List, Any, Tuple
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import re
 import time
@@ -16,6 +16,7 @@ import secrets
 import tempfile
 import uuid
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from html.parser import HTMLParser
 
 # Fix for Windows - psycopg async requires SelectorEventLoop
@@ -33,10 +34,16 @@ from PIL import Image
 from pydantic import BaseModel, Field
 from image_edit import (IMAGE_EDIT_MODEL_ID, IMAGE_EDIT_MODEL_IDS, ImageEditProvenance, editing_allowed, require_editing_user,
                        model_settings as image_edit_model_settings, validate_request as validate_image_edit_request,
-                       assert_job_owner as assert_edit_job_owner, provenance as edit_provenance)
+                       assert_job_owner as assert_edit_job_owner, provenance as edit_provenance,
+                       is_available as image_edit_model_available, evaluation_model_settings as image_edit_evaluation_settings,
+                       SITE_EDITORS as IMAGE_EDIT_SITE_EDITORS, site_editor_id as image_edit_site_editor_id,
+                       RETIRED_MESSAGE as IMAGE_EDIT_RETIRED_MESSAGE,
+                       MAX_REFERENCES as IMAGE_EDIT_MAX_REFERENCES, uses_unmarked_sources as image_edit_uses_unmarked_sources,
+                       unmarked_copy as image_edit_unmarked_copy, demarked_copy as image_edit_demarked_copy)
 from dotenv import load_dotenv
 from pywebpush import webpush, WebPushException
 import imagehash
+from generation_delivery import GenerationDelivery
 import psycopg_pool
 from psycopg import errors
 
@@ -55,9 +62,23 @@ from dynamic_prompts.library import (
     WILDCARD_SET_ID,
 )
 from helper_functions import *
+from helper_functions import _add_watermark_sync, _watermark_layer
 from video_generation import register_video_routes, video_completion_notifier_task
 from characters import register_character_routes
+from history_diagnostics import register_history_diagnostic_routes
 from character_support import validate_attribution, record_attributed_job, capture_character_outcomes
+from growth_tracking import clean_client_id, record_signup_attribution_safely
+from job_history import job_history_task
+from queue_eta import QueueEta, QueuedJob
+from push_preferences import (
+    apply_preferences, clean_preferences, clean_timezone, register_push_preference_routes, with_tap_action,
+)
+from push_reminders import push_reminder_task
+from announcements import news_push_task, register_announcement_routes
+from account_linking import (
+    CannotConnect, bot_auth_headers, claim_join_reward, claim_join_reward_without_linking,
+    join_reward_state, link_provider, linked_account_response,
+)
 
 load_dotenv()
 
@@ -105,6 +126,8 @@ WEBPUSH_CONCURRENCY = max(1, int(os.environ.get("WEBPUSH_CONCURRENCY", "4")))
 INTERNAL_API_TOKEN = os.environ.get("INTERNAL_API_TOKEN")
 # Destination opened when a user clicks a push notification.
 PUBLIC_SITE_URL = (os.environ.get("PUBLIC_SITE_URL") or "https://mobians.ai/").rstrip("/") + "/"
+# Where browsers reach this API; notifications carry it so their "Turn off" button can call back.
+PUBLIC_API_URL = (os.environ.get("PUBLIC_API_URL") or "https://api.mobians.ai").rstrip("/")
 LORAS_FOLDER = os.environ.get("LORAS_FOLDER", r"D:\mobians_api\loras")
 ADMIN_LORA_MAX_UPLOAD_BYTES = max(
     1024 * 1024,
@@ -168,7 +191,19 @@ PAYPAL_API_BASE = "https://api-m.sandbox.paypal.com" if PAYPAL_MODE == "sandbox"
 DEFAULT_MODEL_ID = os.environ.get("DEFAULT_MODEL_ID", "novaMobianXL_v20")
 LORA_SUGGESTION_LIMIT = 3
 LORA_REREQUEST_COOLDOWN_DAYS = 7
-SUPPORTED_LORA_BASE_MODELS = {"Pony", "SD 1.5", "Illustrious", "Anima"}
+SUPPORTED_LORA_BASE_MODELS = {"Pony", "SD 1.5", "Illustrious", "Anima", "Krea 2"}
+from krea2 import MODEL_ID as KROMA_MODEL_ID, capabilities as kroma_capabilities
+from krea2 import validate_request as validate_kroma_request, hydrate_loras as hydrate_kroma_loras
+from krea2 import REGION_LIMITS as KROMA_REGION_LIMITS
+from h3_generation import (MODEL_ID as H3_GENERATION_MODEL_ID, capabilities as h3_generation_capabilities,
+                           validate_request as validate_h3_generation_request,
+                           hydrate_loras as hydrate_h3_generation_loras)
+from prompt_limits import normalize_job_prompts, validate_job_prompt_lengths
+from regional_payload import (
+    MAX_REGION_TEXT_CHARS, REGION_LIMITS, payload_regions, prepare_job_regional, read_stored_preset, regional_capabilities,
+    regional_lora_entries, remove_empty_regions, resolve_region_loras, restrict_regional_job_type,
+    sanitize_preset_regions, sanitize_preset_settings, serialize_regional_payload,
+)
 
 GENERATION_MODEL_COLUMNS = (
     "model_id",
@@ -205,10 +240,15 @@ def _generation_model_from_row(row: Tuple[Any, ...]) -> Dict[str, Any]:
         "is_default",
     ):
         model[key] = bool(model.get(key))
-    if model['model_id'] == IMAGE_EDIT_MODEL_ID:
-        # Capability flags must accompany the database row in every catalog.
-        capabilities = image_edit_model_settings(model['credit_cost'])
+    if model['model_id'] in IMAGE_EDIT_SITE_EDITORS:
+        # Capability flags must accompany the database row in every catalog: the row as the site's editor
+        # (get_generation_models leaves only the site's editor among the active models).
+        capabilities = image_edit_model_settings(model['credit_cost'], model['model_id'], site_editor=model['model_id'])
         model = {**capabilities, **model}
+    elif model['model_id'] == KROMA_MODEL_ID:
+        model = {**model, **kroma_capabilities()}
+    elif model['model_id'] == H3_GENERATION_MODEL_ID:
+        model = {**model, **h3_generation_capabilities()}
     return model
 
 
@@ -232,8 +272,10 @@ async def get_generation_models(include_inactive: bool = False) -> List[Dict[str
                 rows = await acur.fetchall()
         models = [_generation_model_from_row(row) for row in rows]
         if not include_inactive:
-            # Never expose the retired research models, even if a stale row is active.
-            models = [model for model in models if model['model_id'] not in IMAGE_EDIT_MODEL_IDS or model['model_id'] == IMAGE_EDIT_MODEL_ID]
+            # Of the editing models only the site's editor is listed: the first of image_edit.SITE_EDITORS whose
+            # row is active. Never another editor or a retired research model, even if its row is active.
+            site_editor = image_edit_site_editor_id(model['model_id'] for model in models)
+            models = [model for model in models if model['model_id'] not in IMAGE_EDIT_MODEL_IDS or model['model_id'] == site_editor]
         if not models:
             raise HTTPException(status_code=503, detail="No active generation models are configured.")
         return models
@@ -250,15 +292,26 @@ async def get_generation_models(include_inactive: bool = False) -> List[Dict[str
         raise HTTPException(status_code=503, detail="Failed to load generation model settings.") from exc
 
 
+def image_edit_site_editor(model_settings: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The site's editor among the active model settings (get_generation_models leaves no other editing model in
+    them); None while editing is switched off."""
+    return next((model for model in model_settings if model['model_id'] in IMAGE_EDIT_MODEL_IDS), None)
+
+
 async def get_image_edit_model_settings(model_id: str = IMAGE_EDIT_MODEL_ID) -> Dict[str, Any]:
-    """The active database row controls availability and the priority price."""
-    if model_id != IMAGE_EDIT_MODEL_ID:
-        raise HTTPException(400, 'This editing model has been retired. Refresh the editor to use FLUX.2 klein 4B.')
-    settings = await get_generation_models()
-    setting = next((model for model in settings if model['model_id'] == model_id), None)
-    if not setting or not setting.get('is_active') or setting['credit_cost'] <= 0:
+    """The catalog entry an editing job is priced by. For the site's editor the active database row controls
+    availability and the priority price. An editor under evaluation (development backends only) has no price."""
+    site_editor = image_edit_site_editor(await get_generation_models())
+    site_editor_id = site_editor['model_id'] if site_editor else None
+    if site_editor and model_id == site_editor_id:
+        if not site_editor.get('is_active') or site_editor['credit_cost'] <= 0:
+            raise HTTPException(503, 'Editing model pricing is not configured. Apply the model pricing migrations.')
+        return image_edit_model_settings(site_editor['credit_cost'], model_id, site_editor=site_editor_id)
+    if image_edit_model_available(model_id, site_editor_id):
+        return image_edit_model_settings(model_id=model_id, site_editor=site_editor_id)
+    if site_editor is None and model_id in IMAGE_EDIT_SITE_EDITORS:
         raise HTTPException(503, 'Editing model pricing is not configured. Apply the model pricing migrations.')
-    return image_edit_model_settings(priority_credit_cost=setting['credit_cost'], model_id=model_id)
+    raise HTTPException(400, IMAGE_EDIT_RETIRED_MESSAGE)
 
 
 def get_default_generation_model_id(model_settings: Optional[List[Dict[str, Any]]] = None) -> str:
@@ -322,10 +375,17 @@ def _calculate_model_credit_cost(
     model_setting: Dict[str, Any],
     loras: Optional[List[Dict[str, Any]]] = None,
     multiplier: int = 1,
+    region_loras: Optional[List[Dict[str, Any]]] = None,
 ) -> int:
+    """Model cost plus lora_credit_cost per LoRA, times the job's multiplier.
+
+    ``region_loras``: the regional payload's region-LoRA entries (regional_lora_entries); each one counts exactly
+    like a job LoRA.
+    """
     base_cost = int(model_setting.get("credit_cost") or 0)
     per_lora_cost = int(model_setting.get("lora_credit_cost") or 0)
     lora_count = len(loras) if isinstance(loras, list) else 0
+    lora_count += len(region_loras) if isinstance(region_loras, list) else 0
     return (base_cost + (lora_count * per_lora_cost)) * multiplier
 
 
@@ -445,6 +505,33 @@ async def hydrate_generation_loras(loras: Optional[List[Dict[str, Any]]]) -> Opt
             normalized["file_path"] = row[7]
 
     return normalized_loras
+
+
+REGION_LORA_ROW_COLUMNS = ("id", "version_id", "name", "version", "base_model", "file_path", "is_active")
+
+
+async def fetch_region_lora_rows(version_ids: List[int], row_ids: List[int]) -> List[Dict[str, Any]]:
+    """lora_metadata rows for LoRAs per region (regional_payload.resolve_region_loras); read only."""
+    if not version_ids and not row_ids:
+        return []
+    async with db_connection("loras.resolve_region_loras") as aconn:
+        async with aconn.cursor() as acur:
+            await acur.execute(
+                f"""
+                SELECT {", ".join(REGION_LORA_ROW_COLUMNS)}
+                FROM lora_metadata
+                WHERE (%s::bigint[] IS NOT NULL AND version_id = ANY(%s::bigint[]))
+                   OR (%s::bigint[] IS NOT NULL AND id = ANY(%s::bigint[]))
+                """,
+                (
+                    list(version_ids) or None,
+                    list(version_ids) or None,
+                    list(row_ids) or None,
+                    list(row_ids) or None,
+                ),
+            )
+            rows = await acur.fetchall()
+    return [dict(zip(REGION_LORA_ROW_COLUMNS, row)) for row in rows]
 
 
 def _model_maps_from_settings(
@@ -664,15 +751,29 @@ def _loras_cache_response(
 
 
 def _loras_where_clause(status_norm: str) -> str:
+    # LoRAs without a preview image are listed too: the downloader saves them when
+    # CivitAI returns no preview, the site shows a placeholder, and the admin panel
+    # lists them as needing one (image_url NULL).
     if status_norm == "inactive":
-        return "WHERE (image_url IS NOT NULL OR image_blob IS NOT NULL) and is_active = false"
+        return "WHERE is_active = false"
     if status_norm == "all":
-        return "WHERE (image_url IS NOT NULL OR image_blob IS NOT NULL)"
-    return "WHERE (image_url IS NOT NULL OR image_blob IS NOT NULL) and is_active = true"
+        return ""
+    return "WHERE is_active = true"
+
+
+# A preview stored only as image_blob (e.g. the official Krea 2 LoRAs) is served by
+# /lora-image/{id}; image_url is NULL only when the LoRA has no preview at all.
+_LORAS_IMAGE_URL_EXPRESSION = (
+    "COALESCE(NULLIF(image_url, ''), "
+    "CASE WHEN image_blob IS NOT NULL THEN '/lora-image/' || id END) AS image_url"
+)
 
 
 async def _build_loras_response_body(status_norm: str, fields_norm: str) -> tuple[bytes, bytes, int, float, float, float]:
-    select_columns = _loras_select_columns(fields_norm)
+    select_columns = [
+        _LORAS_IMAGE_URL_EXPRESSION if column == "image_url" else column
+        for column in _loras_select_columns(fields_norm)
+    ]
     select_clause = ",\n                    ".join(select_columns)
     query_start = time.perf_counter()
     async with db_connection("loras.get_loras") as aconn:
@@ -841,6 +942,8 @@ async def startup_event():
     global session
     global r
 
+    _get_delivery_coordinator()
+
     session = aiohttp.ClientSession(trust_env=True)
 
     # asyncio.create_task(refresh_fastpass_cache())
@@ -852,6 +955,14 @@ async def startup_event():
     # long-running upscale/hi-res jobs finish even if the tab is closed.
     asyncio.create_task(job_completion_notifier_task())
     asyncio.create_task(character_outcome_task())
+
+    # Keep a slim record of each finished job; the queue itself is purged after 48 hours.
+    asyncio.create_task(job_history_task(lambda: db_pool))
+
+    # Daily-bonus reminders for devices that asked for them (off unless PUSH_REMINDERS_ENABLED=1).
+    asyncio.create_task(push_reminder_task(lambda: db_pool, _send_webpush, PUBLIC_SITE_URL, PUBLIC_API_URL))
+    # "What's new" posts an admin chose to push, to devices that asked for news.
+    asyncio.create_task(news_push_task(lambda: db_pool, _send_webpush, PUBLIC_SITE_URL, PUBLIC_API_URL))
 
     # Video jobs are persisted separately from image jobs so their notifications
     # survive tab closes, device switches, and backend restarts.
@@ -903,14 +1014,20 @@ JOB_NOTIFY_MAX_AGE_MINUTES = 30
 
 
 async def _send_job_completion_notification(
-    user_id: str,
+    user_id: Optional[str],
     status: str,
     job_type: Optional[str],
     model: Optional[str],
     credit_cost: Optional[int],
     refunded: bool,
+    browser_id: Optional[str] = None,
 ) -> None:
-    """Build and dispatch the appropriate push payload for a finished job."""
+    """Build and dispatch the appropriate push payload for a finished job.
+
+    Goes to the browser that queued the job (`browser_id`), signed in or not: finished images are
+    shown and kept only there, so on the account's other devices a tap would open an empty page.
+    An account job that carries no browser id goes to all the account's devices, as it always did.
+    """
     if status == "completed":
         if job_type == "upscale":
             title = "Your upscale is ready!"
@@ -938,7 +1055,10 @@ async def _send_job_completion_notification(
             "data": {"url": PUBLIC_SITE_URL},
         }
     }
-    await send_push_to_user(user_id, payload)
+    if user_id:
+        await send_push_to_user(user_id, payload, browser_id=browser_id)
+    elif browser_id:
+        await send_push_to_anonymous(browser_id, payload)
 
 
 async def character_outcome_task():
@@ -953,11 +1073,12 @@ async def character_outcome_task():
 
 
 async def job_completion_notifier_task():
-    """Poll for finished jobs owned by logged-in users and send a Web Push.
+    """Poll for finished jobs and send a Web Push to the browser that queued them.
 
-    Anonymous (not logged-in) jobs keep the existing client-triggered path in
-    `NotificationService.sendPushNotification`. We only handle `user_id IS NOT NULL`
-    here because those are the subscriptions we can actually target server-side.
+    That browser is found through the id it sent with the job
+    (`generation_queue.requester` = `push_subscriptions.anonymous_id`), so the
+    notification arrives even after the tab is closed, and only where the images
+    are. Only no-account jobs whose browser actually has a subscription are claimed.
     """
     # Small initial delay so the app fully starts and the pool is warm.
     await asyncio.sleep(15)
@@ -976,14 +1097,17 @@ async def job_completion_notifier_task():
                             SELECT id FROM generation_queue
                             WHERE notified_at IS NULL
                               AND status IN ('completed', 'failed')
-                              AND user_id IS NOT NULL
+                              AND (user_id IS NOT NULL OR EXISTS (
+                                  SELECT 1 FROM push_subscriptions device
+                                  WHERE device.anonymous_id = generation_queue.requester
+                                    AND device.user_id IS NULL AND device.notify_jobs))
                               AND create_date > NOW() - (%s || ' minutes')::interval
                             ORDER BY create_date ASC
                             LIMIT 50
                             FOR UPDATE SKIP LOCKED
                         )
                         RETURNING user_id, status, job_type, model, credit_cost,
-                                  COALESCE(refunded, FALSE)
+                                  COALESCE(refunded, FALSE), requester
                         """,
                         (JOB_NOTIFY_MAX_AGE_MINUTES,),
                     )
@@ -991,10 +1115,11 @@ async def job_completion_notifier_task():
                     await aconn.commit()
 
             for row in claimed:
-                user_id, status, job_type, model, credit_cost, refunded = row
+                user_id, status, job_type, model, credit_cost, refunded, requester = row
                 try:
                     await _send_job_completion_notification(
-                        user_id=str(user_id),
+                        user_id=str(user_id) if user_id else None,
+                        browser_id=requester,
                         status=status,
                         job_type=job_type,
                         model=model,
@@ -1014,6 +1139,10 @@ async def job_completion_notifier_task():
 @app.on_event("shutdown")
 async def shutdown_event():
     global db_pool
+    global _delivery_coordinator
+    if _delivery_coordinator is not None:
+        await _delivery_coordinator.close()
+        _delivery_coordinator = None
     if db_pool:
         await db_pool.close()
     await session.close()
@@ -1025,7 +1154,25 @@ def _apply_common_response_headers(response: Response, request_id: str) -> Respo
     response.headers["Access-Control-Allow-Methods"] = "*"
     response.headers["Access-Control-Allow-Headers"] = "*"
     response.headers["X-Request-ID"] = request_id
+    response.headers["Access-Control-Expose-Headers"] = "X-Request-ID"
     return response
+
+
+# A comma-separated list of header names (RFC 9110 tokens), as browsers send in Access-Control-Request-Headers.
+_CORS_HEADER_LIST_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+(?:[ \t]*,[ \t]*[!#$%&'*+.^_`|~0-9A-Za-z-]+)*")
+
+
+def _preflight_allowed_headers(request: Request) -> str:
+    """The headers a preflight allows: the ones the browser asked about, by name.
+
+    "*" allows the same headers, but under the CORS rules it does not cover Authorization, so
+    browsers never cached the permission for signed-in requests and sent a preflight before every
+    one of them (37% of all API requests on 2026-12-10, one extra round trip per status check).
+    """
+    requested = request.headers.get("access-control-request-headers", "").strip()
+    if requested and len(requested) <= 1024 and _CORS_HEADER_LIST_RE.fullmatch(requested):
+        return requested
+    return "*"
 
 
 def _response_diagnostics_for_log(response: Optional[Response]) -> dict[str, Any]:
@@ -1044,7 +1191,8 @@ def _response_diagnostics_for_log(response: Optional[Response]) -> dict[str, Any
 
 @app.middleware("http")
 async def add_cors_headers(request: Request, call_next):
-    request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+    incoming_request_id = request.headers.get("X-Request-ID", "")
+    request_id = incoming_request_id if re.fullmatch(r"[A-Za-z0-9_-]{8,64}", incoming_request_id) else uuid.uuid4().hex[:12]
     start = time.perf_counter()
     response: Optional[Response] = None
     try:
@@ -1053,7 +1201,10 @@ async def add_cors_headers(request: Request, call_next):
             response = JSONResponse(content=None, status_code=200)
             # Cache only the browser's CORS permission; actual requests still authenticate.
             response.headers["Access-Control-Max-Age"] = "600"
-            return _apply_common_response_headers(response, request_id)
+            _apply_common_response_headers(response, request_id)
+            response.headers["Access-Control-Allow-Headers"] = _preflight_allowed_headers(request)
+            response.headers["Vary"] = "Access-Control-Request-Headers"
+            return response
 
         response = await call_next(request)
         return _apply_common_response_headers(response, request_id)
@@ -1075,7 +1226,7 @@ async def add_cors_headers(request: Request, call_next):
         if elapsed_seconds >= SLOW_REQUEST_WARNING_SECONDS or (status_code is not None and status_code >= 500):
             log_method = logger.error if status_code is not None and status_code >= 500 else logger.warning
             log_method(
-                "request_finished request_id=%s method=%s path=%s status=%s elapsed_ms=%.1f client=%s response=%s pool=%s",
+                "request_finished request_id=%s method=%s path=%s status=%s elapsed_ms=%.1f client=%s response=%s pool=%s history_mode=%s",
                 request_id,
                 request.method,
                 request.url.path,
@@ -1084,6 +1235,8 @@ async def add_cors_headers(request: Request, call_next):
                 request.client.host if request.client else None,
                 _json_for_log(_response_diagnostics_for_log(response)),
                 _json_for_log(_db_pool_stats_for_log()),
+                ("metadata" if request.query_params.get("include_blobs", "true").lower() in ("false", "0", "off", "no") else "legacy-blobs")
+                if request.url.path == "/history/sync/images" else "other",
             )
 
 
@@ -1092,7 +1245,8 @@ async def add_cors_headers(request: Request, call_next):
 async def http_exception_handler(request, exc):
     response = JSONResponse(
         status_code=exc.status_code,
-        content={"detail": exc.detail}
+        content={"detail": exc.detail},
+        headers=exc.headers,
     )
     response.headers["Access-Control-Allow-Origin"] = "*"
     response.headers["Access-Control-Allow-Credentials"] = "true"
@@ -1267,13 +1421,16 @@ async def upsert_user(
     email: str = None,
     username: str = None,
     display_name: str = None,
-    avatar_url: str = None
+    avatar_url: str = None,
+    signup_attribution: Any = None,
 ) -> dict:
     """
     Create or update a user. Returns user data with token.
     - If user exists (by discord_user_id or google_user_id), update their info
     - If new user, create with 200 bonus credits
     - Handles account linking (adding google to existing discord account, etc.)
+    - For a new user, `signup_attribution` (what the browser reported about where
+      the visitor came from) is stored after the account is safely committed.
     """
     async with db_pool.connection() as aconn:
         async with aconn.cursor() as acur:
@@ -1282,14 +1439,16 @@ async def upsert_user(
             
             if discord_user_id:
                 await acur.execute(
-                    "SELECT id, credits, last_daily_bonus, daily_bonus_streak FROM users WHERE discord_user_id = %s",
+                    "SELECT id, credits, last_daily_bonus, daily_bonus_streak, discord_user_id, google_user_id, email "
+                    "FROM users WHERE discord_user_id = %s",
                     (discord_user_id,)
                 )
                 existing_user = await acur.fetchone()
             
             if not existing_user and google_user_id:
                 await acur.execute(
-                    "SELECT id, credits, last_daily_bonus, daily_bonus_streak FROM users WHERE google_user_id = %s",
+                    "SELECT id, credits, last_daily_bonus, daily_bonus_streak, discord_user_id, google_user_id, email "
+                    "FROM users WHERE google_user_id = %s",
                     (google_user_id,)
                 )
                 existing_user = await acur.fetchone()
@@ -1300,6 +1459,10 @@ async def upsert_user(
                 credits = existing_user[1]
                 last_daily_bonus = existing_user[2]
                 daily_bonus_streak = existing_user[3]
+                # The account may have a second sign-in method connected; the site needs to know both.
+                discord_user_id = existing_user[4] or discord_user_id
+                google_user_id = existing_user[5] or google_user_id
+                email = email or existing_user[6]
                 
                 # Build update query dynamically to handle linking
                 updates = ["last_login_at = NOW()"]
@@ -1359,7 +1522,12 @@ async def upsert_user(
             # Commit the user creation/update before creating session token
             # This is required because create_session_token uses a separate connection
             await aconn.commit()
-            
+
+            if is_new_user:
+                # A measurement only: it can fail without affecting the signup above.
+                await record_signup_attribution_safely(
+                    aconn, acur, str(user_id), "discord" if discord_user_id else "google", signup_attribution)
+
             # Generate session token and store in database
             token = await create_session_token(str(user_id))
             
@@ -1379,33 +1547,36 @@ async def upsert_user(
             }
 
 
-async def get_credit_cost(model: str, loras: Optional[List[Dict[str, Any]]] = None) -> int:
-    """Get the credit cost for a given model and optional LoRAs."""
+async def get_credit_cost(model: str, loras: Optional[List[Dict[str, Any]]] = None,
+                          region_loras: Optional[List[Dict[str, Any]]] = None) -> int:
+    """Get the credit cost for a given model and optional LoRAs (region-LoRA entries count like job LoRAs)."""
     model_settings = await get_generation_models()
     normalized_model = normalize_model_id(model, model_settings)
     model_setting = get_generation_model_by_id(normalized_model, model_settings)
     if not model_setting:
         raise HTTPException(status_code=503, detail="Generation model settings are inconsistent.")
-    return _calculate_model_credit_cost(model_setting, loras)
+    return _calculate_model_credit_cost(model_setting, loras, region_loras=region_loras)
 
-async def get_upscale_credit_cost(model: str, loras: Optional[List[Dict[str, Any]]] = None) -> int:
+async def get_upscale_credit_cost(model: str, loras: Optional[List[Dict[str, Any]]] = None,
+                                  region_loras: Optional[List[Dict[str, Any]]] = None) -> int:
     """Get the credit cost for an upscale job (base model cost * multiplier + LoRA costs * 3)."""
     model_settings = await get_generation_models()
     normalized_model = normalize_model_id(model, model_settings)
     model_setting = get_generation_model_by_id(normalized_model, model_settings)
     if not model_setting:
         raise HTTPException(status_code=503, detail="Generation model settings are inconsistent.")
-    return _calculate_model_credit_cost(model_setting, loras, UPSCALE_CREDIT_MULTIPLIER)
+    return _calculate_model_credit_cost(model_setting, loras, UPSCALE_CREDIT_MULTIPLIER, region_loras)
 
 
-async def get_hires_credit_cost(model: str, loras: Optional[List[Dict[str, Any]]] = None) -> int:
+async def get_hires_credit_cost(model: str, loras: Optional[List[Dict[str, Any]]] = None,
+                                region_loras: Optional[List[Dict[str, Any]]] = None) -> int:
     """Get the credit cost for a hi-res (generate+upscale) job (base model cost * 4 + LoRA costs * 4)."""
     model_settings = await get_generation_models()
     normalized_model = normalize_model_id(model, model_settings)
     model_setting = get_generation_model_by_id(normalized_model, model_settings)
     if not model_setting:
         raise HTTPException(status_code=503, detail="Generation model settings are inconsistent.")
-    return _calculate_model_credit_cost(model_setting, loras, HIRES_CREDIT_MULTIPLIER)
+    return _calculate_model_credit_cost(model_setting, loras, HIRES_CREDIT_MULTIPLIER, region_loras)
 
 
 class ImageData(BaseModel):
@@ -1523,8 +1694,9 @@ DYNAMIC_PROMPT_CATEGORY_VOTER_TRANSACTION_TYPE = "dynamic_category_vote_given"
 
 class JobData(BaseModel):
     expected_credit_cost: Optional[int] = Field(default=None, ge=0)
-    reference_images: List[str] = Field(default_factory=list, max_length=2)
-    reference_image_uuids: List[str] = Field(default_factory=list, max_length=2)
+    # The most any editor takes; image_edit.validate_request applies each editor's own limit.
+    reference_images: List[str] = Field(default_factory=list, max_length=IMAGE_EDIT_MAX_REFERENCES)
+    reference_image_uuids: List[str] = Field(default_factory=list, max_length=IMAGE_EDIT_MAX_REFERENCES)
     parent_image_uuid: Optional[str] = Field(default=None, max_length=120)
     root_image_uuid: Optional[str] = Field(default=None, max_length=120)
     character_id: Optional[str] = None
@@ -1550,12 +1722,25 @@ class JobData(BaseModel):
     rating: Optional[bool] = None
     enable_upscale: Optional[bool] = False
     is_dev_job: Optional[bool] = False
+    # Instruction editing with an editor under evaluation: rewrite the instruction with the worker's prompt
+    # enhancer first. image_edit.validate_request drops it for every other model.
+    enhance_prompt: Optional[bool] = False
+    # Instruction editing: another shape for the result than the first picture's ("16:9"), for an editor that
+    # offers shapes. image_edit.validate_request checks it and drops it for every other model.
+    output_shape: Optional[str] = Field(default=None, max_length=8)
+    # Instruction editing: widen image 1 to output_shape without touching it, for an editor that can extend.
+    # image_edit.validate_request checks it, writes the instruction, and drops it for every other model.
+    extend_image: Optional[bool] = False
     loras: Optional[List[Dict[str, Any]]] = None
     lossy_images: Optional[bool] = False
     regional_prompting: Optional[Dict[str, Any]] = None
     dynamic_prompting: Optional[DynamicPromptingConfig] = None
     # New fields for credit system
     queue_type: Optional[str] = "free"  # "free" or "priority"
+    # The browser's own random id (the site's `notifications-user-id`). Stored as
+    # generation_queue.requester so no-account use can be counted; typed loosely so
+    # an odd value is dropped by clean_client_id instead of failing the request.
+    client_id: Optional[Any] = None
 
 
 class ImageRequestModel(JobData):
@@ -2732,50 +2917,58 @@ async def _award_dynamic_prompt_vote_rewards(
     }
 
 
-def _expand_regional_dynamic_prompts(
+def _known_category_tokens_to_engine_wildcards(template: str, allowed_wildcards: set[str]) -> str:
+    """Like _category_tokens_to_engine_wildcards, but only for real categories: Danbooru-style tags such as
+    blue_eyes_open or looking_at_viewer keep their single underscores (they are not category tokens)."""
+    return re.sub(
+        r"(?<!_)_([A-Za-z0-9](?:[-\w/]*[A-Za-z0-9])?)_(?!_)",
+        lambda match: f"__{match.group(1)}__" if match.group(1) in allowed_wildcards else match.group(0),
+        template,
+    )
+
+
+async def _expand_regional_dynamic_prompts(
     regional_prompting: Optional[Dict[str, Any]],
-    config: DynamicPromptingConfig,
+    *,
     seed: int,
-    root_map: Dict[str, Any],
-) -> Optional[Dict[str, Any]]:
-    if not regional_prompting or not regional_prompting.get("enabled"):
-        return regional_prompting
+    user_id: Optional[str],
+    assets: Dict[str, Any],
+) -> set[str]:
+    """Expand dynamic syntax inside regional prompts, in place, region by region (SPEC 4.3).
 
-    regions = regional_prompting.get("regions")
-    if not isinstance(regions, list):
-        return regional_prompting
-
-    expanded_payload = json.loads(json.dumps(regional_prompting))
-    expanded_regions = expanded_payload.get("regions", [])
-    base_config = _dynamic_config_dict(config)
-    base_config.pop("selected_preview_index", None)
-    base_config["preview_count"] = 1
-
-    for region_index, region in enumerate(expanded_regions):
-        if not isinstance(region, dict):
-            continue
-
-        prompt = str(region.get("prompt", "")).strip()
-        if prompt:
-            region_config = dict(base_config)
-            region_config["expansion_seed"] = seed + 1009 + (region_index * 17)
-            region["prompt"] = expand_dynamic_prompt(
-                _category_tokens_to_engine_wildcards(prompt),
-                region_config,
-                wildcard_root_map=root_map,
-            ).expanded_prompt
-
-        negative_prompt = str(region.get("negative_prompt", "")).strip()
-        if negative_prompt:
-            negative_config = dict(base_config)
-            negative_config["expansion_seed"] = seed + 2009 + (region_index * 17)
-            region["negative_prompt"] = expand_dynamic_prompt(
-                _category_tokens_to_engine_wildcards(negative_prompt),
-                negative_config,
-                wildcard_root_map=root_map,
-            ).expanded_prompt
-
-    return expanded_payload
+    A prompt or negative is expanded only when its own text has dynamic syntax (variants, known category tokens or
+    template tokens), independently of the main prompt; any other text, tags with underscores included, is left
+    exactly as written. Syntax errors and unknown template tokens are a 400 naming the region. Returns the ids of
+    the regions that were expanded (the submit response reports their final text).
+    """
+    allowed_wildcards = _allowed_dynamic_prompt_wildcard_ids(assets)
+    expanded: set[str] = set()
+    for region_index, region in enumerate(payload_regions(regional_prompting)):
+        for field, what, seed_offset in (("prompt", "prompt", 1009), ("negative_prompt", "negative prompt", 2009)):
+            text = str(region.get(field) or "").strip()
+            if not text or not _has_dynamic_prompt_syntax(text, allowed_wildcards):
+                continue
+            label = f"Region {region_index + 1} {what}"
+            try:
+                template = text
+                if _extract_dynamic_prompt_template_ids(template):
+                    template = await _resolve_dynamic_prompt_template_tokens(template, user_id, assets)
+                # In a worker thread: a 3,000-character template takes ~0.5 s of pure-Python parsing, and a job can
+                # carry sixteen of them (8 regions x prompt/negative); the event loop keeps serving other requests.
+                expansion = await asyncio.to_thread(
+                    expand_dynamic_prompt,
+                    _known_category_tokens_to_engine_wildcards(template, allowed_wildcards),
+                    # Random mode with a seed per region and field: reproducible for the job's expansion seed.
+                    {"mode": "random", "preview_count": 1, "expansion_seed": seed + seed_offset + region_index * 17},
+                    wildcard_root_map=assets["root_map"],
+                )
+            except HTTPException as exc:
+                raise HTTPException(status_code=exc.status_code, detail=f"{label}: {exc.detail}") from exc
+            except DynamicPromptError as exc:
+                raise HTTPException(status_code=400, detail=f"{label}: {exc}") from exc
+            region[field] = expansion.expanded_prompt
+            expanded.add(region["id"])
+    return expanded
 
 
 @app.get("/dynamic-prompts/library")
@@ -3685,27 +3878,118 @@ async def replace_request_image_with_original_by_hash(job_data: JobData) -> None
         )
 
 
+# Where an editing picture's stored copy is looked up by its perceptual hash, and how far the hash may be off.
+# Edit results first (a few thousand rows a month: near matches are cheap), then generated pictures (an exact match,
+# as get_image_by_hash does; the table has tens of millions of rows). Either way the pixels come from the job's row
+# in generation_queue, which is only kept for a few days: an older picture has no stored copy and is used as sent.
+EDIT_SOURCE_LOOKUPS = (("image_edit_hashes", 4), ("hashes", 0))
+EDIT_SOURCE_CANDIDATES = 3
+
+
+async def stored_pictures_by_hash(image_hash: int) -> list[str]:
+    found = []
+    async with db_connection("jobs.resolve_unmarked_edit_picture") as aconn:
+        async with aconn.cursor() as acur:
+            for table, distance in EDIT_SOURCE_LOOKUPS:
+                await acur.execute(
+                    "SELECT (string_to_array(trim(both '{}' from g.finished_images), ','))[h.finished_images_index] "
+                    f"FROM {table} h JOIN generation_queue g ON g.id = h.job_id "
+                    f"WHERE h.hash <@ (%s::bigint, {distance}) ORDER BY h.created_date DESC LIMIT {EDIT_SOURCE_CANDIDATES}",
+                    (image_hash,),
+                )
+                found += [row[0] for row in await acur.fetchall() if row[0]]
+    return found
+
+
+async def use_unmarked_edit_pictures(job_data: JobData, edit_input: Optional[dict]) -> None:
+    """An editing picture that the site itself handed out carries the site's mark, and editing models copy or move
+    it. Like img2img, the edit works on the picture without the mark instead: for an editor that asks for it,
+    image 1 and every further picture is replaced by its stored copy when the hash finds one and the pixels agree
+    (image_edit.same_picture). Stored copies last a few days; after that the mark is computed away where it is on
+    the picture exactly as the site draws it (image_edit.without_mark). A picture that is neither, or any failure
+    here, leaves the request as sent."""
+    if edit_input is None or not image_edit_uses_unmarked_sources(job_data.model):
+        return
+    ways = []
+
+    async def unmarked(value: str) -> Optional[str]:
+        copy = None
+        try:
+            image_hash = await twos_complement(str(await asyncio.to_thread(image_phash_from_base64, value)), 64)
+            stored = await stored_pictures_by_hash(image_hash)
+            copy = await asyncio.to_thread(image_edit_unmarked_copy, value, stored, _add_watermark_sync) if stored else None
+        except Exception as exc:
+            logging.error("Error resolving the unmarked copy of an editing picture: %s", exc)
+        way = "stored copy" if copy else None
+        if copy is None:
+            try:
+                copy = await asyncio.to_thread(image_edit_demarked_copy, value, _watermark_layer)
+                way = "mark computed away" if copy else None
+            except Exception as exc:
+                logging.error("Error computing the mark off an editing picture: %s", exc)
+        ways.append(way or "as sent")
+        return copy
+
+    pictures = [job_data.image, *(edit_input.get("reference_images") or [])]
+    copies = [await unmarked(value) for value in pictures]
+    job_data.image = copies[0] or pictures[0]
+    references = [copy or value for copy, value in zip(copies[1:], pictures[1:])]
+    edit_input["reference_images"] = references
+    job_data.reference_images = references
+    logging.info("Editing pictures without the site's mark: %s", ", ".join(ways))
+
+
 @app.post("/submit_job/")
 async def submit_job(
     job_data: JobData,
     background_tasks: BackgroundTasks,
     user: Optional[dict] = Depends(get_current_user),
 ):
+    # Padded blank runs freeze the generators' prompt parser: collapse them, then refuse oversized text
+    # before any model lookup, charge or queue insert.
+    normalize_job_prompts(job_data)
+    validate_job_prompt_lengths(job_data)
+
     # Ensure model is always valid even if clients send stale/renamed ids.
     edit_input = None
     is_instruction_model = job_data.model in IMAGE_EDIT_MODEL_IDS
     if is_instruction_model:
         require_editing_user(user)
-        edit_input = await asyncio.to_thread(validate_image_edit_request, job_data)
     elif job_data.job_type == 'instruction_edit' or job_data.reference_images:
         raise HTTPException(400, 'Instruction editing requires an available editing model.')
     model_settings = await get_generation_models()
     if is_instruction_model:
+        # Which editor is the site's follows from the model rows; any other is refused or is one under evaluation.
+        site_editor = image_edit_site_editor(model_settings)
+        edit_input = await asyncio.to_thread(
+            validate_image_edit_request, job_data, site_editor['model_id'] if site_editor else None)
+    if job_data.model == KROMA_MODEL_ID and not any(
+        m['model_id'] == KROMA_MODEL_ID and m.get('is_active', True) for m in model_settings
+    ):
+        raise HTTPException(503, 'Kroma is temporarily unavailable. Choose another generation model.')
+    if is_instruction_model:
         model_settings = [*[m for m in model_settings if m['model_id'] not in IMAGE_EDIT_MODEL_IDS], await get_image_edit_model_settings(job_data.model)]
+    if job_data.model == H3_GENERATION_MODEL_ID and not any(
+        m['model_id'] == job_data.model and m.get('is_active', True) for m in model_settings
+    ):
+        raise HTTPException(503, 'MiniMax H3 Image is temporarily unavailable. Choose another generation model.')
     job_data.model = normalize_model_id(job_data.model, model_settings)
     active_model_setting = get_generation_model_by_id(job_data.model, model_settings)
     if not active_model_setting:
         raise HTTPException(status_code=503, detail="Generation model settings are inconsistent.")
+
+    # Regional prompting: one validator for every model (regional_payload.py). Afterwards job_data.regional_prompting
+    # is the canonical version-2 payload (disabled for models without regional support) and a prefixed
+    # control_image is gone; malformed settings are refused here, before any charge.
+    regional_outcome = prepare_job_regional(
+        job_data, active_model_setting,
+        limits=KROMA_REGION_LIMITS if job_data.model == KROMA_MODEL_ID else REGION_LIMITS,
+    )
+
+    if job_data.model == KROMA_MODEL_ID:
+        validate_kroma_request(job_data)
+    if job_data.model == H3_GENERATION_MODEL_ID:
+        validate_h3_generation_request(job_data)
 
     # CRITICAL: Validate that img2img/inpainting/upscale jobs have required image data.
     # This prevents a frontend bug where job_type is set but image data is missing.
@@ -3738,9 +4022,26 @@ async def submit_job(
         )
         job_data.color_inpaint = None
 
-    await replace_request_image_with_original_by_hash(job_data)
+    # After the job-type fallbacks above: regions only travel with job types the model applies them to.
+    restrict_regional_job_type(job_data, active_model_setting, regional_outcome)
 
-    job_data.loras = await hydrate_generation_loras(job_data.loras)
+    await replace_request_image_with_original_by_hash(job_data)
+    await use_unmarked_edit_pictures(job_data, edit_input)
+
+    if job_data.model == KROMA_MODEL_ID:
+        job_data.loras = await hydrate_kroma_loras(job_data.loras, db_connection)
+    elif job_data.model == H3_GENERATION_MODEL_ID:
+        job_data.loras = await hydrate_h3_generation_loras(job_data.loras, db_connection)
+    else:
+        job_data.loras = await hydrate_generation_loras(job_data.loras)
+
+    # LoRAs per region (SDXL/Anima; other models already dropped them): every one is resolved from lora_metadata and
+    # checked against the model and the LoRA limits before any charge. Needs the hydrated job LoRAs: a region copy of
+    # a job LoRA is dropped.
+    await resolve_region_loras(
+        job_data.regional_prompting, job_loras=job_data.loras, model_setting=active_model_setting,
+        fetch_rows=fetch_region_lora_rows, outcome=regional_outcome,
+    )
 
     # Determine queue type and credit cost
     queue_type = job_data.queue_type or "free"
@@ -3749,6 +4050,9 @@ async def submit_job(
 
     is_upscale_job = (job_data.job_type == "upscale")
     is_hires_job = (job_data.job_type == HIRES_JOB_TYPE)
+    credit_multiplier = (
+        UPSCALE_CREDIT_MULTIPLIER if is_upscale_job else (HIRES_CREDIT_MULTIPLIER if is_hires_job else 1)
+    )
     if is_upscale_job or is_hires_job:
         # Expensive jobs: require priority queue + authentication
         queue_type = "priority"
@@ -3770,26 +4074,16 @@ async def submit_job(
             )
         
         user_id = user["user_id"]
-        credit_cost = (
-            _calculate_model_credit_cost(
-                active_model_setting,
-                job_data.loras,
-                UPSCALE_CREDIT_MULTIPLIER,
-            )
-            if is_upscale_job
-            else (
-                _calculate_model_credit_cost(
-                    active_model_setting,
-                    job_data.loras,
-                    HIRES_CREDIT_MULTIPLIER,
-                )
-                if is_hires_job
-                else _calculate_model_credit_cost(active_model_setting, job_data.loras)
-            )
+        # Region-LoRA entries count exactly like job LoRAs.
+        credit_cost = _calculate_model_credit_cost(
+            active_model_setting,
+            job_data.loras,
+            credit_multiplier,
+            regional_lora_entries(job_data.regional_prompting),
         )
         
         if is_instruction_model and job_data.expected_credit_cost != credit_cost:
-            raise HTTPException(409, f'Klein priority now costs {credit_cost} credits per image. Review the updated price and try again.')
+            raise HTTPException(409, f'A priority edit now costs {credit_cost} credits. Review the updated price and try again.')
         if user["credits"] < credit_cost:
             raise HTTPException(
                 status_code=402,
@@ -3840,18 +4134,25 @@ async def submit_job(
         (job_data.dynamic_prompting and job_data.dynamic_prompting.enabled)
         or _has_dynamic_prompt_syntax(dynamic_prompt_candidate)
     )
+    # Regions are expanded on their own (SPEC 4.3): only a region whose own text has dynamic syntax.
+    should_try_regional_dynamic = not is_instruction_model and any(
+        _has_dynamic_prompt_syntax(str(region.get(field) or ""))
+        for region in payload_regions(job_data.regional_prompting)
+        for field in ("prompt", "negative_prompt")
+    )
     allowed_wildcards: set[str] = set()
-    if should_try_dynamic_prompt:
+    resolved_dynamic_prompt = None
+    if should_try_dynamic_prompt or should_try_regional_dynamic:
         dynamic_prompt_assets = await _load_dynamic_prompt_assets(user_id=user["user_id"] if user else None)
         allowed_wildcards = _allowed_dynamic_prompt_wildcard_ids(dynamic_prompt_assets)
-        resolved_dynamic_prompt = _resolve_dynamic_prompt_request(
-            job_data.prompt,
-            job_data.dynamic_prompting,
-            allowed_wildcards,
-        )
+        if should_try_dynamic_prompt:
+            resolved_dynamic_prompt = _resolve_dynamic_prompt_request(
+                job_data.prompt,
+                job_data.dynamic_prompting,
+                allowed_wildcards,
+            )
     else:
         dynamic_prompt_assets = None
-        resolved_dynamic_prompt = None
 
     if resolved_dynamic_prompt and dynamic_prompt_assets:
         dynamic_prompt_template, dynamic_prompt_config = resolved_dynamic_prompt
@@ -3872,22 +4173,52 @@ async def submit_job(
             dynamic_expanded_prompt = expansion.expanded_prompt
             dynamic_prompt_config.expansion_seed = expansion.seed
             dynamic_prompt_config.selected_preview_index = expansion.selected_preview_index
-            job_data.regional_prompting = _expand_regional_dynamic_prompts(
-                job_data.regional_prompting,
-                dynamic_prompt_config,
-                expansion.seed,
-                dynamic_prompt_assets["root_map"],
-            )
         except DynamicPromptError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # Filter out prompts
+    if should_try_regional_dynamic and dynamic_prompt_assets:
+        # Paired with the main prompt's expansion when it was expanded (as before); otherwise the job seed, so a
+        # stale expansion_seed left in the site's settings cannot pin every job's regions to one variant.
+        regional_seed = (
+            job_data.dynamic_prompting.expansion_seed
+            if resolved_dynamic_prompt and job_data.dynamic_prompting
+            and job_data.dynamic_prompting.expansion_seed is not None
+            else job_data.seed
+        )
+        regional_outcome.expanded_ids = await _expand_regional_dynamic_prompts(
+            job_data.regional_prompting,
+            seed=regional_seed,
+            user_id=user["user_id"] if user else None,
+            assets=dynamic_prompt_assets,
+        )
+
+    # Filter out prompts (promptFilter also filters the regional prompts in place, SPEC 4.2)
     job_data.prompt, job_data.negative_prompt = await promptFilter(job_data)
     if is_instruction_model:
         # Keep the shared prompt filter, but Klein has no negative conditioning.
         job_data.negative_prompt = ''
     else:
         job_data.negative_prompt = await fortify_default_negative(job_data.negative_prompt)
+        for region in payload_regions(job_data.regional_prompting):
+            if region.get("negative_prompt"):
+                fortified = await fortify_default_negative(region["negative_prompt"])
+                # Only when it still fits: the additions must not turn an accepted negative into a refusal (workers
+                # add the region negative to the main negative, which carries its own fortification).
+                if len(fortified) <= MAX_REGION_TEXT_CHARS:
+                    region["negative_prompt"] = fortified
+    # A region whose prompt the expansion or the filter emptied is removed like any empty region.
+    job_data.regional_prompting, removed_after_filter = remove_empty_regions(job_data.regional_prompting)
+    regional_outcome.removed_empty += removed_after_filter
+    if removed_after_filter and credit_cost > 0:
+        # The LoRAs of a removed region are not used, so they are not charged (never more than the checked cost).
+        credit_cost = _calculate_model_credit_cost(
+            active_model_setting, job_data.loras, credit_multiplier, regional_lora_entries(job_data.regional_prompting))
+    # Validate expanded/filtered prompts before entering the charge transaction.
+    validate_job_prompt_lengths(job_data, expanded=True)
+    if job_data.model == KROMA_MODEL_ID:
+        validate_kroma_request(job_data, validate_images=False)
+    if job_data.model == H3_GENERATION_MODEL_ID:
+        validate_h3_generation_request(job_data)
     if dynamic_prompt_template:
         dynamic_expanded_prompt = job_data.prompt
 
@@ -3899,11 +4230,8 @@ async def submit_job(
         credit_cost=credit_cost
     )
 
-    regional_prompt_payload: Optional[str] = None
-    if image_request_data.regional_prompting and image_request_data.regional_prompting.get("enabled"):
-        regional_prompt_payload = "__regional_prompting__:" + json.dumps(
-            image_request_data.regional_prompting
-        )
+    # The canonical payload (version 2 with the version-1 fields filled) behind the prefix workers read.
+    regional_prompt_payload: Optional[str] = serialize_regional_payload(image_request_data.regional_prompting)
 
     async with db_pool.connection() as aconn:
         async with aconn.cursor() as acur:
@@ -3932,13 +4260,13 @@ async def submit_job(
                     color_inpaint, control_image, scheduler, steps, negative_prompt,
                     width, height, guidance_scale, seed, batch_size, strength,
                     job_type, model, fast_pass_code, rating, enable_upscale, fast_pass_enabled, 
-                    is_dev_job, loras, lossy_images, user_id, queue_type, credit_cost, edit_input
+                    is_dev_job, loras, lossy_images, user_id, requester, queue_type, credit_cost, edit_input
                 ) VALUES (
                     gen_random_uuid(), 'pending', NULL,
                     %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s
                 ) RETURNING id;
             """,
                 (
@@ -3968,6 +4296,7 @@ async def submit_job(
                     json.dumps(image_request_data.loras),  # Convert loras to JSON
                     image_request_data.lossy_images,
                     user_id,
+                    clean_client_id(job_data.client_id),  # requester: the browser's own id
                     queue_type,
                     credit_cost,
                     json.dumps(edit_input) if edit_input is not None else None,
@@ -4000,11 +4329,46 @@ async def submit_job(
         response_data["expanded_prompt"] = dynamic_expanded_prompt
         if dynamic_prompt_template:
             response_data["prompt_template"] = dynamic_prompt_template
+    if regional_outcome.requested:
+        response_data["regional"] = regional_outcome.response(image_request_data.regional_prompting)
     if credit_cost > 0:
         response_data["credits_used"] = credit_cost
         response_data["credits_remaining"] = new_balance
     
     return JSONResponse(content=response_data)
+
+
+def _civitai_paid_access_notice(version: Any) -> Optional[str]:
+    """Explain why a CivitAI version cannot be requested yet, or return None.
+
+    CivitAI reports ``paidAccess`` on every version: ``None`` when the files are
+    free, ``{"permanent": true}`` when they always cost Buzz, and
+    ``{"permanent": false, "endsAt": ...}`` during timed early access. Paid
+    files answer the downloader with HTTP 403 "Early Access", so these versions
+    are left out of search results and cannot be requested.
+    """
+    paid_access = version.get("paidAccess") if isinstance(version, dict) else None
+    if not paid_access:
+        return None
+
+    permanent_notice = "This LoRA requires paid access (Buzz) on CivitAI, so it can't be requested here."
+    if not isinstance(paid_access, dict) or paid_access.get("permanent"):
+        return permanent_notice
+
+    try:
+        ends_at = datetime.fromisoformat(str(paid_access.get("endsAt")).replace("Z", "+00:00"))
+    except ValueError:
+        return permanent_notice
+    if ends_at.tzinfo is None:
+        ends_at = ends_at.replace(tzinfo=timezone.utc)
+    if ends_at <= datetime.now(timezone.utc):
+        return None
+
+    return (
+        "This LoRA is in paid early access on CivitAI until "
+        f"{ends_at:%b} {ends_at.day}, {ends_at.year}. You can request it after that date."
+    )
+
 
 @app.get("/search_civitAi_loras_by_query/{query}")
 async def search_civitAi_loras_by_query(query: str, show_nsfw: bool = False):
@@ -4077,6 +4441,10 @@ async def search_civitAi_loras_by_query(query: str, show_nsfw: bool = False):
 
             # Only surface LoRAs that match the model families supported in the app.
             if not is_supported_lora_base_model(lora_info['base_model'], supported_lora_base_models):
+                continue
+
+            # Paid and early-access files cannot be downloaded, so they are not requestable.
+            if _civitai_paid_access_notice(model):
                 continue
 
             # add the lora_info to the lora_page_info
@@ -4393,6 +4761,7 @@ async def search_civitAi_loras_by_id(id: str, show_nsfw: bool = False):
             'tags': data.get('tags'),
         }
 
+        paid_access_notices: List[str] = []
         for model in data['modelVersions']:
             lora_info = {
                 'model_version_id': model.get('id'),
@@ -4412,10 +4781,20 @@ async def search_civitAi_loras_by_id(id: str, show_nsfw: bool = False):
             if not is_supported_lora_base_model(lora_info['base_model'], supported_lora_base_models):
                 continue
 
+            # Paid and early-access files cannot be downloaded, so they are not requestable.
+            paid_access_notice = _civitai_paid_access_notice(model)
+            if paid_access_notice:
+                paid_access_notices.append(paid_access_notice)
+                continue
+
             # add the lora_info to the lora_page_info
             lora_page_info['model'] = lora_info
 
             loras.append({**lora_page_info, **lora_info})
+
+        # A direct ID lookup deserves a reason instead of an empty result list.
+        if not loras and paid_access_notices:
+            raise HTTPException(status_code=422, detail=paid_access_notices[0])
     else:
         raise HTTPException(status_code=502, detail="CivitAI response did not include model versions")
 
@@ -4482,6 +4861,10 @@ async def search_civitAi_loras_by_user(username: str, show_nsfw: bool = False):
 
             # Only surface LoRAs that match the model families supported in the app.
             if not is_supported_lora_base_model(lora_info['base_model'], supported_lora_base_models):
+                continue
+
+            # Paid and early-access files cannot be downloaded, so they are not requestable.
+            if _civitai_paid_access_notice(model):
                 continue
 
             # add the lora_info to the lora_page_info
@@ -4559,6 +4942,12 @@ async def validate_lora_suggestion_version(
             ),
         )
 
+    # Search results already hide paid versions; this also covers direct API
+    # calls and versions that became paid after the search was shown.
+    paid_access_notice = _civitai_paid_access_notice(payload)
+    if paid_access_notice:
+        raise HTTPException(status_code=422, detail=paid_access_notice)
+
     normalized_submitted_base_model = str(submitted_base_model or "").strip()
     if normalized_submitted_base_model and normalized_submitted_base_model != actual_base_model:
         raise HTTPException(
@@ -4635,7 +5024,9 @@ async def add_lora_suggestion(lora_data: addLoraSuggestion, user: dict = Depends
                         lora_data.lora_version_id,
                         lora_data.name,
                         lora_data.version,
-                        lora_data.status,
+                        # Always pending, whatever the client sent: a request waits for an admin's approval,
+                        # and the downloader fetches every row that says approved.
+                        "pending",
                         requestor,
                         lora_data.is_nsfw,
                         lora_data.is_minor,
@@ -4776,6 +5167,30 @@ async def get_pending_queue_position(acur, job_id: str, fast_pass_enabled: bool,
     return row[0] if row else None
 
 
+queue_wait_estimates = QueueEta(lambda: db_pool)
+
+
+async def waiting_job_eta_seconds(job_details: dict[str, Any]) -> Optional[int]:
+    """Seconds until a waiting job's images should be ready, judged for its own model and tier (queue_eta.py).
+
+    The queue position shown beside it stays the site-wide count. The site-wide figure this replaces is kept
+    for the moments the queue cannot be read."""
+    position = job_details.get("queue_position")
+    if position is None:
+        return None                       # claimed by a worker: the page shows "Generating images..."
+    created = job_details.get("create_date")
+    if isinstance(created, datetime):
+        try:
+            eta = await queue_wait_estimates.estimate(QueuedJob(
+                str(job_details["id"]), job_details.get("model"), bool(job_details.get("fast_pass_enabled")),
+                created.timestamp()))
+            if eta is not None:
+                return eta
+        except Exception:
+            logger.exception("queue_eta_failed job=%s", job_details.get("id"))
+    return compute_eta_seconds(position, await get_jobs_per_sec(db_pool))
+
+
 async def get_generation_job_details(job_id: str) -> Optional[dict[str, Any]]:
     async with db_connection("jobs.get_generation_job_details") as aconn:
         async with aconn.cursor() as acur:
@@ -4784,7 +5199,8 @@ async def get_generation_job_details(job_id: str) -> Optional[dict[str, Any]]:
                 SELECT id, status, create_date, COALESCE(fast_pass_enabled, FALSE),
                       finished_images, prompt, prompt_template, negative_prompt, seed, guidance_scale,
                        job_type, model, error_message, loras, lossy_images,
-                       user_id, credit_cost, COALESCE(refunded, FALSE), control_image, edit_input
+                       user_id, credit_cost, COALESCE(refunded, FALSE), control_image, edit_input,
+                       last_updated_date
                 FROM generation_queue
                 WHERE id = %s
                 """,
@@ -4802,6 +5218,8 @@ async def get_generation_job_details(job_id: str) -> Optional[dict[str, Any]]:
     return {
         "id": str(row[0]),
         "status": row[1],
+        "create_date": row[2],
+        "fast_pass_enabled": row[3],
         "queue_position": queue_position,
         "finished_images": row[4],
         "prompt": row[5],
@@ -4819,7 +5237,27 @@ async def get_generation_job_details(job_id: str) -> Optional[dict[str, Any]]:
         "refunded": row[17],
         "control_image": row[18],
         "edit_provenance": edit_provenance(row[19]),
+        "last_updated_date": row[20],
     }
+
+
+async def get_generation_status_details(job_id: str) -> Optional[dict[str, Any]]:
+    """Poll without fetching result blobs, reference images or editing inputs."""
+    async with db_connection('jobs.get_generation_status_details') as aconn:
+        async with aconn.cursor() as acur:
+            await acur.execute('''
+                SELECT id, status, create_date, COALESCE(fast_pass_enabled,FALSE),
+                       job_type, model, error_message, user_id, credit_cost,
+                       COALESCE(refunded,FALSE), last_updated_date
+                FROM generation_queue WHERE id = %s
+            ''',(job_id,))
+            row = await acur.fetchone()
+            if not row:
+                return None
+            position = await get_pending_queue_position(acur,str(row[0]),row[3],row[2]) if row[1]=='pending' else None
+    return dict(id=str(row[0]),status=row[1],create_date=row[2],fast_pass_enabled=row[3],queue_position=position,
+                job_type=row[4],model=row[5],error_message=row[6],user_id=row[7],
+                credit_cost=row[8],refunded=row[9],last_updated_date=row[10])
 
 
 def parse_regional_prompting(raw_control_image: Optional[str]) -> Optional[dict[str, Any]]:
@@ -4938,6 +5376,65 @@ def _split_finished_images(finished_images: Any) -> List[str]:
 
 
 _hash_persistence_scheduled_job_ids: set[str] = set()
+_delivery_coordinator: GenerationDelivery | None = None
+
+
+def _get_delivery_coordinator():
+    global _delivery_coordinator
+    if _delivery_coordinator is None:
+        _delivery_coordinator = GenerationDelivery(
+            _load_delivery_job, _job_image_hash_metadata, _persist_prepared_hashes,
+            current_revision=_delivery_current_revision)
+    return _delivery_coordinator
+
+
+async def _load_delivery_job(job_id):
+    details = await get_generation_job_details(job_id)
+    if details is None:
+        raise HTTPException(status_code=404,detail='Job not found')
+    if details['status'] != 'completed':
+        raise HTTPException(status_code=409,detail='Job not completed yet')
+    return details
+
+
+async def _observe_prepared_job(job_id, revision):
+    await _get_delivery_coordinator().get(job_id,revision)
+
+
+async def _delivery_current_revision(job_id):
+    details = await get_generation_status_details(job_id)
+    return details['last_updated_date'] if details and details['status'] == 'completed' else None
+
+
+async def _prepared_job_for_request(job_id, details, user):
+    prepared = await _get_delivery_coordinator().get(job_id,details['last_updated_date'])
+    # A full payload read can observe a newer owner/model/output revision.
+    assert_edit_job_owner(prepared.details,user)
+    return prepared
+
+
+def _prepared_job_response(details, images):
+    # Legacy base64 JSON rendering is CPU work too; binary downloads avoid it.
+    return JSONResponse(content=dict(status='completed',
+        result=[base64.b64encode(image.data).decode('utf-8') for image in images],
+        prompt=details['prompt'],prompt_template=details.get('prompt_template'),
+        edit_provenance=details.get('edit_provenance')))
+
+
+async def _persist_prepared_hashes(prepared, images):
+    return await insert_image_hashes([image.image_hash for image in images],prepared.metadata,
+                                    SimpleNamespace(job_id=prepared.job_id),
+                                    expected_revision=prepared.revision)
+
+
+async def _hash_revision_matches(acur, job_id, revision):
+    if revision is None:
+        return True
+    # Serialize with output replacement while keeping the existing advisory
+    # lock/delete/insert transaction and avoiding an unsafe EXISTS shortcut.
+    await acur.execute('SELECT status,last_updated_date FROM generation_queue WHERE id=%s FOR SHARE',(job_id,))
+    row = await acur.fetchone()
+    return bool(row and row[0]=='completed' and str(row[1])==str(revision))
 
 
 def _image_hash_insert_lock_id(job_id: Any) -> int:
@@ -4954,8 +5451,11 @@ def _schedule_hash_persistence(job_id: str, background_tasks: BackgroundTasks, t
     return True
 
 
-async def insert_image_hashes(image_hashes, metadata, job_data):
+async def insert_image_hashes(image_hashes, metadata, job_data, *, expected_revision=None):
     logging.info("Inserting image hashes")
+
+    if metadata.get("job_type") == "instruction_edit" or metadata.get("model") in IMAGE_EDIT_MODEL_IDS:
+        return await insert_image_edit_hashes(image_hashes, metadata, job_data, expected_revision=expected_revision)
 
     lora_text = ""
     for lora in metadata.get("loras") or []:
@@ -4986,9 +5486,39 @@ async def insert_image_hashes(image_hashes, metadata, job_data):
     async with db_pool.connection() as aconn:
         async with aconn.cursor() as acur:
             await acur.execute("SELECT pg_advisory_xact_lock(%s)", (_image_hash_insert_lock_id(job_id),))
+            if not await _hash_revision_matches(acur,job_id,expected_revision):
+                return False
             await acur.execute("DELETE FROM hashes WHERE job_id = %s", (job_id,))
             await acur.executemany(insert_query, values)
             await aconn.commit()
+    return True
+
+
+async def insert_image_edit_hashes(image_hashes, metadata, job_data, *, expected_revision=None):
+    # Do not put edits in hashes: that table also resolves original generation pixels.
+    # Only retain public recipe fields; never reference images or private lineage IDs.
+    context = metadata.get("edit_provenance") or {}
+    provenance = {key: context[key] for key in (
+        "instruction", "model", "seed", "guidance_scale", "steps", "width", "height", "masked"
+    ) if key in context}
+    job_id = str(job_data.job_id)
+    values = [(
+        job_id, index, image_hash, metadata.get("prompt", ""), metadata.get("seed"),
+        metadata.get("guidance_scale"), metadata["model"], json.dumps(provenance),
+    ) for index, image_hash in enumerate(image_hashes, start=1)]
+    async with db_pool.connection() as aconn:
+        async with aconn.cursor() as acur:
+            await acur.execute("SELECT pg_advisory_xact_lock(%s)", (_image_hash_insert_lock_id(job_id),))
+            if not await _hash_revision_matches(acur,job_id,expected_revision):
+                return False
+            await acur.execute("DELETE FROM public.image_edit_hashes WHERE job_id = %s", (job_id,))
+            await acur.executemany("""
+                INSERT INTO public.image_edit_hashes
+                    (job_id, finished_images_index, hash, instruction, seed, cfg, model, edit_provenance)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+            """, values)
+            await aconn.commit()
+    return True
 
 
 async def twos_complement(hexstr, bits):
@@ -5030,6 +5560,7 @@ def _job_image_hash_metadata(job_details: Dict[str, Any]) -> Dict[str, Any]:
         "loras": job_details["loras"] or [],
         "lossy_images": bool(job_details["lossy_images"]),
         "regional_prompting": parse_regional_prompting(job_details["control_image"]),
+        "edit_provenance": job_details.get("edit_provenance"),
     }
 
 
@@ -5065,135 +5596,55 @@ async def _run_hash_persistence_task(job_id: str, task_func, *args):
 
 @app.post("/get_job/")
 async def get_job(job_data: GetJobData, background_tasks: BackgroundTasks, user: Optional[dict] = Depends(get_current_user)):
-    metadata = {}
-    error_message = None
-    refund_info = None  # Will be populated if a refund is issued
-
-    job_details = await get_generation_job_details(job_data.job_id)
+    job_details = await get_generation_status_details(job_data.job_id)
     assert_edit_job_owner(job_details, user)
-
     if not job_details:
         raise HTTPException(status_code=404, detail="Job not found")
 
-    job_status = job_details["status"]
-    queue_position = job_details["queue_position"]
-    finished_images = job_details["finished_images"]
-    metadata["prompt"] = job_details["prompt"]
-    if job_details.get("prompt_template"):
-        metadata["prompt_template"] = job_details["prompt_template"]
-    metadata["negative_prompt"] = job_details["negative_prompt"]
-    metadata["seed"] = job_details["seed"]
-    metadata["guidance_scale"] = job_details["guidance_scale"]
-    metadata["job_type"] = job_details["job_type"]
-    metadata["model"] = job_details["model"]
-    error_message = job_details["error_message"]
-    metadata['loras'] = job_details["loras"]
-    metadata['lossy_images'] = job_details["lossy_images"]
-    job_user_id = job_details["user_id"]
-    job_credit_cost = job_details["credit_cost"]
-    job_refunded = job_details["refunded"]
-    metadata['regional_prompting'] = parse_regional_prompting(job_details["control_image"])
-    metadata['edit_provenance'] = job_details.get('edit_provenance')
-
-    # Helper function to issue refund if eligible
-    async def try_refund(reason: str) -> dict | None:
-        """Attempt to refund credits for this job. Returns refund info or None."""
-        if job_refunded or job_credit_cost <= 0 or not job_user_id:
+    async def try_refund(reason):
+        if job_details["refunded"] or job_details["credit_cost"] <= 0 or not job_details["user_id"]:
             return None
-        
         try:
-            async with db_pool.connection() as refund_conn:
-                async with refund_conn.cursor() as refund_cur:
-                    await refund_cur.execute(
-                        "SELECT * FROM safe_refund_credits(%s, %s)",
-                        (job_data.job_id, reason)
-                    )
-                    refund_result = await refund_cur.fetchone()
-                    if refund_result and refund_result[0]:  # success = True
-                        logging.info(f"Refunded {refund_result[2]} credits for job {job_data.job_id}: {reason}")
-                        return {
-                            "credits_refunded": refund_result[2],
-                            "new_balance": refund_result[1],
-                            "reason": reason
-                        }
-        except Exception as e:
-            logging.error(f"Failed to refund credits for job {job_data.job_id}: {e}")
+            async with db_pool.connection() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("SELECT * FROM safe_refund_credits(%s, %s)", (job_data.job_id, reason))
+                    result = await cur.fetchone()
+                    if result and result[0]:
+                        return dict(credits_refunded=result[2], new_balance=result[1], reason=reason)
+        except Exception:
+            logging.exception("Failed to refund credits for job %s", job_data.job_id)
         return None
 
-    if job_status == "completed":
-
-        if finished_images:
-            job_id = str(job_data.job_id)
-            base64_strings = _split_finished_images(finished_images)
-
-            # Add watermark and metadata
-            watermarked_image_base64 = []
-            for i in range(len(base64_strings)):
-                image = await asyncio.to_thread(decode_base64_to_image, base64_strings[i])
-                watermarked_image_base64.append(
-                    await add_image_metadata(image.convert("RGB"), metadata, lossy_image=metadata['lossy_images'])
-                )
-
-            # Generate hashes for each image and store them in DB along with image info
-            # Pass the results for images and other necessary data to the background task
-            if job_details['model'] not in IMAGE_EDIT_MODEL_IDS:
-                _schedule_hash_persistence(job_id, background_tasks, process_images_and_store_hashes,
-                                           watermarked_image_base64, metadata, job_data)
-
-            return JSONResponse(
-                content={
-                    "status": "completed",
-                    "result": watermarked_image_base64,
-                    "prompt": job_details["prompt"],
-                    "prompt_template": job_details.get("prompt_template"),
-                    "edit_provenance": job_details.get("edit_provenance"),
-                }
-            )
-        else:
-            logging.error(
-                f"Job {job_data.job_id} marked as completed but has no finished images"
-            )
-            # Issue refund for completed job with no images
-            refund_info = await try_refund("Job completed but no images generated")
-            response_content = {
-                "status": "error",
-                "message": "Job completed but no images found. Your credits have been refunded." if refund_info else "Job completed but no images found",
-            }
-            if refund_info:
-                response_content["refund"] = refund_info
-            return JSONResponse(content=response_content)
-    elif job_status in ["pending", "processing"]:
-        # Use helper_functions cache to compute ETA
-        jobs_per_sec = await get_jobs_per_sec(db_pool)
-        eta_seconds = compute_eta_seconds(queue_position, jobs_per_sec)
-        return JSONResponse(
-            content={
-                "status": job_status,
-                "queue_position": queue_position,
-                "eta": eta_seconds,
-            }
-        )
-    elif job_status == "failed":
-        # Issue refund for failed jobs
-        refund_info = await try_refund(f"Generation failed: {error_message or 'Unknown error'}")
-        response_content = {
-            "status": "failed", 
-            "message": error_message
-        }
-        if refund_info:
-            response_content["refund"] = refund_info
-            response_content["message"] = f"{error_message or 'Generation failed'}. Your credits have been refunded."
-        return JSONResponse(content=response_content)
-    else:
-        return JSONResponse(
-            content={"status": "error", "message": "Unknown job status"}
-        )
+    status = job_details["status"]
+    if status == "completed":
+        prepared = await _prepared_job_for_request(str(job_data.job_id), job_details, user)
+        job_details = prepared.details
+        images = await prepared.all_images()
+        if images:
+            return await asyncio.get_running_loop().run_in_executor(
+                _get_delivery_coordinator().executor,_prepared_job_response,job_details,images)
+        refund = await try_refund("Job completed but no images generated")
+        response = dict(status="error", message="Job completed but no images found. Your credits have been refunded." if refund else "Job completed but no images found")
+        if refund:
+            response['refund'] = refund
+        return JSONResponse(content=response)
+    if status in {"pending", "processing"}:
+        return JSONResponse(content=dict(status=status, queue_position=job_details['queue_position'],
+                                         eta=await waiting_job_eta_seconds(job_details)))
+    if status == "failed":
+        error = job_details['error_message']
+        refund = await try_refund(f"Generation failed: {error or 'Unknown error'}")
+        response = dict(status="failed", message=error)
+        if refund:
+            response.update(refund=refund,message=f"{error or 'Generation failed'}. Your credits have been refunded.")
+        return JSONResponse(content=response)
+    return JSONResponse(content=dict(status="error", message="Unknown job status"))
 
 
 @app.post("/get_job_status/")
 async def get_job_status(job_data: GetJobData, background_tasks: BackgroundTasks, user: Optional[dict] = Depends(get_current_user)):
     """Lightweight status-only endpoint for polling. Returns no image data."""
-    job_details = await get_generation_job_details(job_data.job_id)
+    job_details = await get_generation_status_details(job_data.job_id)
     assert_edit_job_owner(job_details, user)
 
     if not job_details:
@@ -5207,20 +5658,11 @@ async def get_job_status(job_data: GetJobData, background_tasks: BackgroundTasks
     job_refunded = job_details["refunded"]
 
     if job_status == "completed":
-        finished_images = _split_finished_images(job_details["finished_images"])
-        if finished_images and job_details['model'] not in IMAGE_EDIT_MODEL_IDS:
-            _schedule_hash_persistence(
-                str(job_data.job_id),
-                background_tasks,
-                process_finished_job_images_and_store_hashes,
-                job_details["finished_images"],
-                _job_image_hash_metadata(job_details),
-                job_data,
-            )
+        _schedule_hash_persistence(str(job_data.job_id),background_tasks,
+                                   _observe_prepared_job,str(job_data.job_id),job_details['last_updated_date'])
         return JSONResponse(content={"status": "completed"})
     elif job_status in ["pending", "processing"]:
-        jobs_per_sec = await get_jobs_per_sec(db_pool)
-        eta_seconds = compute_eta_seconds(queue_position, jobs_per_sec)
+        eta_seconds = await waiting_job_eta_seconds(job_details)
         return JSONResponse(
             content={
                 "status": job_status,
@@ -5263,68 +5705,20 @@ async def get_job_image(job_id: str, image_index: int, user: Optional[dict] = De
     """Return a single generated image as binary. Index 0-3 for the 4 images."""
     if image_index < 0 or image_index > 3:
         raise HTTPException(status_code=400, detail="image_index must be 0-3")
-
-    job_details = await get_generation_job_details(job_id)
-    assert_edit_job_owner(job_details, user)
-
-    if not job_details:
+    details = await get_generation_status_details(job_id)
+    assert_edit_job_owner(details, user)
+    if details is None:
         raise HTTPException(status_code=404, detail="Job not found")
-
-    job_status = job_details["status"]
-    finished_images = job_details["finished_images"]
-    prompt = job_details["prompt"]
-    negative_prompt = job_details["negative_prompt"]
-    seed = job_details["seed"]
-    guidance_scale = job_details["guidance_scale"]
-    job_type = job_details["job_type"]
-    model = job_details["model"]
-    loras = job_details["loras"]
-    lossy_images = job_details["lossy_images"]
-
-    if job_status != "completed":
+    if details['status'] != 'completed':
         raise HTTPException(status_code=409, detail="Job not completed yet")
-
-    if not finished_images:
+    prepared = await _prepared_job_for_request(job_id, details, user)
+    if not prepared.images:
         raise HTTPException(status_code=404, detail="No images available")
-
-    finished_images = finished_images.strip("{}")
-    base64_strings = finished_images.split(",")
-
-    if image_index >= len(base64_strings):
+    if image_index >= len(prepared.images):
         raise HTTPException(status_code=404, detail="Image index out of range")
-
-    metadata = {
-        "prompt": prompt,
-        "negative_prompt": negative_prompt,
-        "seed": seed,
-        "guidance_scale": guidance_scale,
-        "job_type": job_type,
-        "model": model,
-        "loras": loras,
-        "lossy_images": lossy_images,
-        "regional_prompting": parse_regional_prompting(job_details["control_image"]),
-        "edit_provenance": job_details.get("edit_provenance"),
-    }
-
-    image = await asyncio.to_thread(decode_base64_to_image, base64_strings[image_index])
-    watermarked_base64 = await add_image_metadata(image.convert("RGB"), metadata, lossy_image=lossy_images)
-
-    # Decode the watermarked base64 back to binary
-    # add_image_metadata returns "data:<mime>;base64,<data>" format
-    if "," in watermarked_base64:
-        header, b64_data = watermarked_base64.split(",", 1)
-        media_type = "image/webp" if "webp" in header else "image/png"
-    else:
-        b64_data = watermarked_base64
-        media_type = "image/webp" if lossy_images else "image/png"
-
-    image_bytes = base64.b64decode(b64_data)
-
-    return Response(
-        content=image_bytes,
-        media_type=media_type,
-        headers={"Cache-Control": "private, max-age=3600"},
-    )
+    image = await prepared.image(image_index)
+    return Response(content=image.data, media_type=image.media_type,
+                    headers={"Cache-Control": "private, max-age=3600"})
 
 
 @app.get("/get_loras/")
@@ -5364,6 +5758,12 @@ async def enhanced_filter(prompt, pattern, replacement):
 
 
 async def promptFilter(data):
+    """Apply the site's prompt policy; returns (prompt, negative_prompt) for the main prompt.
+
+    Every regional prompt of data.regional_prompting (an enabled canonical payload) is filtered in place by the
+    same rules: misspelling fixes, excluded-artist removal and the character rule. Regional negatives, like the
+    main negative, are not edited here.
+    """
     prompt = data.prompt
     negative_prompt = data.negative_prompt
 
@@ -5399,51 +5799,18 @@ async def promptFilter(data):
         ],
     }
 
-    # Update any above misspellings in the prompt with correct spelling
-    for correct, misspellings in corrections.items():
-        for misspelling in misspellings:
-            prompt = await enhanced_filter(prompt, re.escape(misspelling), correct)
+    async def corrected(text):
+        # Update any above misspellings in the prompt with correct spelling
+        for correct, misspellings in corrections.items():
+            for misspelling in misspellings:
+                text = await enhanced_filter(text, re.escape(misspelling), correct)
+        return text
 
-    # # If above is in prompt we grab artist list from DB and remove them if they were in the prompt
-    artist_list = []
-    try:
-        # Connect to the database
-        async with db_pool.connection() as aconn:
-            async with aconn.cursor() as acur:
-                # Execute the query
-                await acur.execute("SELECT Artist FROM excluded_artist")
-                rows = await acur.fetchall()
-
-                # Build the artist list
-                artist_list = [row[0] for row in rows]
-
-        # Convert the entire prompt to lowercase
-        lowercase_prompt = prompt.lower()
-
-        # Check and remove any filtered phrases from the prompt
-        for phrase in artist_list:
-            # Convert the phrase to lowercase
-            lowercase_phrase = phrase.lower()
-
-            # Replace the lowercase phrase in the lowercase prompt
-            lowercase_prompt = lowercase_prompt.replace(lowercase_phrase, "")
-
-        # Reconstruct the original case structure of the prompt
-        # by iterating over the original prompt and the lowercase prompt
-        final_prompt = ""
-        for orig_char, lower_char in zip(prompt, lowercase_prompt):
-            if lower_char == " " and orig_char != " ":
-                # If a character is replaced by space, keep the space
-                final_prompt += " "
-            else:
-                # Otherwise, use the original character
-                final_prompt += orig_char
-
-        # Now final_prompt contains the modified prompt with original case structure
-        prompt = final_prompt
-
-    except Exception as e:
-        print(f"Database error encountered: {e}")
+    # Regional prompts (the canonical payload from regional_payload) get the same policy as the main prompt.
+    regions = payload_regions(getattr(data, "regional_prompting", None))
+    artist_list = await _load_excluded_artists()
+    prompt = _remove_excluded_artists(await corrected(prompt), artist_list)
+    region_prompts = [_remove_excluded_artists(await corrected(region["prompt"]), artist_list) for region in regions]
 
     character_list = [
         "cream the rabbit",
@@ -5642,22 +6009,61 @@ async def promptFilter(data):
         "ecstasy",
     ]
 
-    # If character is in prompt, filter out censored tags from prompt
-    if any(character in prompt.lower() for character in character_list):
+    def without_censored_tags(text, original):
         for tag in censored_tags:
-            prompt = prompt.lower().replace(tag.lower(), "")
+            text = text.lower().replace(tag.lower(), "")
 
         # If prompt is changed remove the prompt "blush" from prompt
-        if prompt != data.prompt.lower():
-            prompt = prompt.replace("blush", "")
+        if text != original.lower():
+            text = text.replace("blush", "")
+        return text
 
+    # If character is in prompt, filter out censored tags from prompt. The main prompt and every regional prompt
+    # are read together: a character named only inside a region triggers the rule for the whole job.
+    if any(character in text.lower() for text in [prompt, *region_prompts] for character in character_list):
+        prompt = without_censored_tags(prompt, data.prompt)
+        region_prompts = [without_censored_tags(text, region["prompt"]) for text, region in zip(region_prompts, regions)]
+
+        # The safety negative goes into the main negative, which every worker keeps inside regions too (a regional
+        # negative is added to it, never replaces it).
         negative_prompt = (
             "(cleavage), navel, 3d, blush, sweat, ((underwear)), (bikini), (nipples), sex, (breasts), nude, "
             + negative_prompt
         )
         logging.error(prompt)
 
+    for region, text in zip(regions, region_prompts):
+        region["prompt"] = text
     return prompt, negative_prompt
+
+
+async def _load_excluded_artists() -> List[str]:
+    """Artist names removed from every prompt (excluded_artist table); none when the database is unavailable."""
+    try:
+        async with db_pool.connection() as aconn:
+            async with aconn.cursor() as acur:
+                await acur.execute("SELECT Artist FROM excluded_artist")
+                rows = await acur.fetchall()
+        return [str(row[0]) for row in rows if row and row[0]]
+    except Exception as e:
+        print(f"Database error encountered: {e}")
+        return []
+
+
+def _remove_excluded_artists(prompt: str, artist_list: List[str]) -> str:
+    """Remove every excluded artist name wherever it appears, ignoring case; the rest stays as written.
+
+    (The previous character-by-character rebuild kept a name that was not at the very end of the prompt and cut
+    the end of the prompt instead.)"""
+    lowered = prompt.lower()
+    for phrase in artist_list:
+        # Plain substring test first: the list can be long and runs for up to nine prompts per job, and compiling a
+        # pattern per name would overflow re's cache. A regex runs only for a name the prompt contains.
+        if phrase.lower() not in lowered:
+            continue
+        prompt = re.sub(re.escape(phrase), "", prompt, flags=re.IGNORECASE)
+        lowered = prompt.lower()
+    return prompt
 
 
 async def fortify_default_negative(negative_prompt):
@@ -5677,6 +6083,9 @@ class Subscription(BaseModel):
     endpoint: str
     expirationTime: Optional[str]
     keys: dict
+    # Optional and typed loosely: odd values are ignored by push_preferences, never refused.
+    timezone: Optional[Any] = None       # the device's IANA zone, for reminder timing
+    preferences: Optional[Any] = None    # {jobs?, reminders?, news?}; only sent when the person just chose them
 
 
 def _vapid_claims() -> dict:
@@ -5700,8 +6109,11 @@ async def _delete_push_subscription(endpoint: str) -> None:
         logging.warning(f"Failed to prune dead push subscription {endpoint}: {exc}")
 
 
-async def _send_webpush(endpoint: str, p256dh: str, auth: str, payload: dict) -> bool:
-    """Send a single web push. Returns True on success. Prunes dead subs."""
+async def _send_webpush(endpoint: str, p256dh: str, auth: str, payload: dict, ttl: Optional[int] = None) -> bool:
+    """Send a single web push. Returns True on success. Prunes dead subs.
+
+    `ttl` is how long the push service may hold it for an offline device (default WEBPUSH_TTL_SECONDS).
+    """
     if not VAPID_PRIVATE_KEY:
         logger.warning("VAPID_PRIVATE_KEY not configured; skipping push notification")
         return False
@@ -5714,8 +6126,9 @@ async def _send_webpush(endpoint: str, p256dh: str, auth: str, payload: dict) ->
                     "endpoint": endpoint,
                     "keys": {"p256dh": p256dh, "auth": auth},
                 },
-                data=json.dumps(payload),
-                ttl=WEBPUSH_TTL_SECONDS,
+                # Every notification says what a tap does (open the site); without that a tap only dismisses it.
+                data=json.dumps(with_tap_action(payload)),
+                ttl=ttl if ttl is not None else WEBPUSH_TTL_SECONDS,
                 timeout=WEBPUSH_TIMEOUT_SECONDS,
                 vapid_private_key=VAPID_PRIVATE_KEY,
                 vapid_claims=_vapid_claims(),
@@ -5752,15 +6165,23 @@ async def _send_webpush(endpoint: str, p256dh: str, auth: str, payload: dict) ->
         return False
 
 
-async def send_push_to_user(user_id: str, payload: dict) -> int:
-    """Send the given payload to every subscription owned by user_id."""
+async def send_push_to_user(user_id: str, payload: dict, browser_id: Optional[str] = None) -> int:
+    """Send a finished-job payload to the devices of user_id that want those.
+
+    Every device of the account (a video or a LoRA is there on all of them), or with
+    `browser_id` only that browser (an image job, whose results only it holds).
+    """
     if not user_id:
         return 0
     async with db_connection("push.send_to_user") as aconn:
         async with aconn.cursor() as acur:
             await acur.execute(
-                "SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = %s",
-                (user_id,),
+                """
+                SELECT endpoint, p256dh, auth
+                FROM push_subscriptions
+                WHERE user_id = %s AND notify_jobs AND (%s::text IS NULL OR anonymous_id = %s)
+                """,
+                (user_id, browser_id or None, browser_id or None),
             )
             rows = await acur.fetchall()
     sent = 0
@@ -5780,7 +6201,7 @@ async def send_push_to_anonymous(anonymous_id: str, payload: dict) -> int:
                 """
                 SELECT endpoint, p256dh, auth
                 FROM push_subscriptions
-                WHERE anonymous_id = %s AND user_id IS NULL
+                WHERE anonymous_id = %s AND user_id IS NULL AND notify_jobs
                 """,
                 (anonymous_id,),
             )
@@ -5826,9 +6247,13 @@ async def subscribe(
                 """,
                 (user_id, anonymous_id, subscription.endpoint, p256dh, auth),
             )
+            # The page re-posts its subscription on every load; switches only change when it sends them.
+            preferences = await apply_preferences(
+                acur, subscription.endpoint, clean_preferences(subscription.preferences),
+                clean_timezone(subscription.timezone))
             await aconn.commit()
 
-    return {"status": "subscribed", "linked_to_user": bool(user_id)}
+    return {"status": "subscribed", "linked_to_user": bool(user_id), "preferences": preferences}
 
 
 @app.post("/unsubscribe")
@@ -5843,34 +6268,14 @@ async def unsubscribe(payload: Dict[str, Any]):
 
 @app.get("/send_notification/{user_id}")
 async def send_notification(user_id: str):
-    """Send the 'image ready' notification.
+    """Kept only so site versions still cached in browsers do not get an error.
 
-    `user_id` here is whatever id the caller stored at subscribe-time. It may
-    be a real authenticated user UUID OR the client-side anonymous id.
-    We try both so the existing frontend (anon trigger on poll-complete) and
-    server-initiated flows both work.
+    Browsers used to call this when their own no-account job finished. The server now
+    sends that notification itself (job_completion_notifier_task, through the browser id
+    stored on the job), which also works after the tab is closed, so sending here as
+    well would notify twice. It takes no credentials and does nothing.
     """
-    payload = {
-        "notification": {
-            "title": "Your image is ready!",
-            "body": "Click to view your generation.",
-            "vibrate": [100, 50, 100],
-            "data": {"url": PUBLIC_SITE_URL},
-        }
-    }
-
-    sent = 0
-    # Authenticated match (user_id is a UUID string).
-    try:
-        sent += await send_push_to_user(user_id, payload)
-    except Exception as exc:
-        logging.warning(f"send_push_to_user failed: {exc}")
-    # Anonymous fallback (legacy behavior).
-    sent += await send_push_to_anonymous(user_id, payload)
-
-    if sent == 0:
-        return {"status": "failed", "detail": "No active subscriptions"}
-    return {"status": "sent", "count": sent}
+    return {"status": "sent", "count": 0}
 
 
 # ============================================
@@ -5964,10 +6369,13 @@ class DiscordAuthCode(BaseModel):
     code: str
     redirect_uri: Optional[str] = None
     link: Optional[bool] = False  # Allow link parameter from frontend
+    # Where the visitor came from (see growth_tracking.py). Typed loosely so an odd
+    # value is cleaned or dropped instead of failing the sign-in.
+    attribution: Optional[Any] = None
 
 
-@app.post("/discord_auth/")
-async def discord_auth(auth_code: DiscordAuthCode):
+async def _fetch_discord_identity(auth_code: DiscordAuthCode) -> tuple:
+    """Exchange the one-time code with Discord. Returns (the Discord user, the servers they are in)."""
     discord_token_url = "https://discord.com/api/oauth2/token"
     client_id = os.environ.get("DISCORD_CLIENT_ID")
     client_secret = os.environ.get("DISCORD_CLIENT_SECRET")
@@ -6028,12 +6436,28 @@ async def discord_auth(auth_code: DiscordAuthCode):
             status_code=500, detail=f"Failed to connect to Discord API: {str(e)}"
         )
 
+    return user_data, guilds
+
+
+@app.post("/discord_auth/")
+async def discord_auth(
+    auth_code: DiscordAuthCode,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+):
+    """Sign in with Discord, or (link=true, with a session) connect Discord to the signed-in account.
+
+    Either way, an account whose Discord user is in the Mobians server gets the one-time join reward.
+    """
+    user_data, guilds = await _fetch_discord_identity(auth_code)
+
     user_id = user_data.get("id")  # Get the user's ID
     username = user_data.get("username")
     global_name = user_data.get("global_name")
 
     your_guild_id = "1095514548112461924"  # Replace with your Discord server's ID
     is_member_of_your_guild = any(guild["id"] == your_guild_id for guild in guilds)
+    # Shown when they are not in the server, so someone who picked the wrong Discord account can tell.
+    discord_name = global_name or username
     role_ids_to_check = [
         "1100272052008652922",
     ]
@@ -6050,7 +6474,7 @@ async def discord_auth(auth_code: DiscordAuthCode):
                     "user_id": user_id,
                     "role_ids": role_ids_to_check,
                 },
-                headers={"Authorization": "YourSecretToken"},
+                headers=bot_auth_headers(),
             ) as bot_resp:
                 if bot_resp.status == 200:
                     bot_data = await bot_resp.json()
@@ -6064,13 +6488,58 @@ async def discord_auth(auth_code: DiscordAuthCode):
     if avatar_hash:
         avatar_url = f"https://cdn.discordapp.com/avatars/{user_id}/{avatar_hash}.png"
 
+    if auth_code.link:
+        # Connect this Discord account to the account that is signed in; see account_linking.py.
+        current_user = await get_current_user(credentials)
+        async with db_connection("auth.link_discord") as aconn:
+            async with aconn.cursor() as acur:
+                try:
+                    linked = await link_provider(aconn, acur, current_user, "discord", user_id)
+                except CannotConnect as refusal:
+                    # That Discord account cannot be connected to this one (it has its own Mobians account, or this
+                    # account already has a different Discord connected). The join reward is still paid here, once;
+                    # account_linking.py explains why that is safe.
+                    reward = await claim_join_reward_without_linking(
+                        aconn, acur, current_user["user_id"], user_id, is_member_of_your_guild, refusal.reason)
+                    reward["discord_name"] = discord_name
+                    logging.info("discord_connect_refused reason=%s reward=%s", refusal.reason, reward["status"])
+                    if reward["status"] == "already_claimed":
+                        why = ("That Discord account already has its own Mobians account, so it can't be connected to this "
+                               "one (accounts can't be merged)." if refusal.reason == "has_own_account" else
+                               "This account already has a different Discord account connected, so this one can't be "
+                               "connected too.")
+                        raise HTTPException(status_code=409, detail=(
+                            f"{why} The Discord join reward has already been paid, so there is nothing more to claim.")) from None
+                    if reward["status"] == "unavailable":
+                        raise refusal
+                    response = linked_account_response(dict(current_user), credentials.credentials)
+                    if reward["status"] == "granted":
+                        response["credits"] = reward["new_balance"]
+                    # Not connected: this account does not take on that Discord account's identity or roles.
+                    response.update({"linked": False, "not_connected_reason": refusal.reason,
+                                     "is_member_of_your_guild": is_member_of_your_guild, "discord_reward": reward})
+                    return response
+                reward = await claim_join_reward(
+                    aconn, acur, linked["user_id"], user_id, is_member_of_your_guild, "link")
+        reward["discord_name"] = discord_name
+        response = linked_account_response(linked, credentials.credentials)
+        if reward.get("status") == "granted":
+            response["credits"] = reward["new_balance"]
+        response.update({
+            "is_member_of_your_guild": is_member_of_your_guild,
+            "has_required_role": has_required_role,
+            "discord_reward": reward,
+        })
+        return response
+
     # Create or update user in database and get JWT token
     try:
         user_record = await upsert_user(
             discord_user_id=user_id,
             username=username,
             display_name=global_name or username,
-            avatar_url=avatar_url
+            avatar_url=avatar_url,
+            signup_attribution=None if auth_code.link else auth_code.attribution,
         )
     except Exception as e:
         logging.error(f"Error upserting user: {e}")
@@ -6084,10 +6553,26 @@ async def discord_auth(auth_code: DiscordAuthCode):
             "display_name": global_name or username,
         }
 
+    # One-time credits for being in the server. Never allowed to fail the sign-in.
+    reward = {"status": "unavailable"}
+    try:
+        async with db_connection("auth.discord_join_reward") as aconn:
+            async with aconn.cursor() as acur:
+                reward = await claim_join_reward(
+                    aconn, acur, user_record["user_id"], user_id, is_member_of_your_guild, "login")
+    except Exception as e:
+        logging.warning(f"Discord join reward check failed: {e}")
+    reward["discord_name"] = discord_name
+    if reward.get("status") == "granted":
+        user_record["credits"] = reward["new_balance"]
+
     return {
         "status": "success",
         "is_member_of_your_guild": is_member_of_your_guild,
         "has_required_role": has_required_role,
+        "discord_reward": reward,
+        "google_user_id": user_record.get("google_user_id"),
+        "email": user_record.get("email"),
         "discord_user_id": user_id,
         "username": username,
         "display_name": global_name or username,
@@ -6106,10 +6591,13 @@ class GoogleAuthCode(BaseModel):
     code: str
     redirect_uri: Optional[str] = None
     link: Optional[bool] = False  # Allow link parameter from frontend
+    # Where the visitor came from (see growth_tracking.py). Typed loosely so an odd
+    # value is cleaned or dropped instead of failing the sign-in.
+    attribution: Optional[Any] = None
 
 
-@app.post("/google_auth/")
-async def google_auth(auth_code: GoogleAuthCode):
+async def _fetch_google_identity(auth_code: GoogleAuthCode) -> dict:
+    """Exchange the one-time code with Google. Returns the Google user (sub, email, name, picture)."""
     token_url = "https://oauth2.googleapis.com/token"
     client_id = os.environ.get("GOOGLE_CLIENT_ID")
     client_secret = os.environ.get("GOOGLE_CLIENT_SECRET")
@@ -6152,6 +6640,26 @@ async def google_auth(auth_code: GoogleAuthCode):
             status_code=500, detail=f"Failed to connect to Google API: {str(e)}"
         )
 
+    return user_data
+
+
+@app.post("/google_auth/")
+async def google_auth(
+    auth_code: GoogleAuthCode,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+):
+    """Sign in with Google, or (link=true, with a session) connect Google to the signed-in account."""
+    user_data = await _fetch_google_identity(auth_code)
+
+    if auth_code.link:
+        # Connect this Google account to the account that is signed in; see account_linking.py.
+        current_user = await get_current_user(credentials)
+        async with db_connection("auth.link_google") as aconn:
+            async with aconn.cursor() as acur:
+                linked = await link_provider(
+                    aconn, acur, current_user, "google", user_data.get("sub"), email=user_data.get("email"))
+        return linked_account_response(linked, credentials.credentials)
+
     # Create or update user in database and get JWT token
     try:
         user_record = await upsert_user(
@@ -6159,7 +6667,8 @@ async def google_auth(auth_code: GoogleAuthCode):
             email=user_data.get("email"),
             username=user_data.get("email"),
             display_name=user_data.get("name") or user_data.get("email"),
-            avatar_url=user_data.get("picture")
+            avatar_url=user_data.get("picture"),
+            signup_attribution=None if auth_code.link else auth_code.attribution,
         )
     except Exception as e:
         logging.error(f"Error upserting user: {e}")
@@ -6181,6 +6690,8 @@ async def google_auth(auth_code: GoogleAuthCode):
         "username": user_data.get("email"),
         "display_name": user_data.get("name") or user_data.get("email"),
         "picture": user_data.get("picture"),
+        # Set when this account also has Discord connected.
+        "discord_user_id": user_record.get("discord_user_id"),
         # New fields for credits system
         "user_id": user_record["user_id"],
         "credits": user_record["credits"],
@@ -6267,8 +6778,18 @@ async def get_user_credits(user: dict = Depends(require_auth)):
             next_daily_bonus = int(row[3]) if row and row[3] is not None else 30
             next_daily_streak = int(row[4]) if row and row[4] is not None else 1
 
+    # Whether the one-time Discord join reward is still on offer (None until its table exists).
+    discord_join_reward = None
+    try:
+        async with db_connection("credits.discord_join_reward") as aconn:
+            async with aconn.cursor() as acur:
+                discord_join_reward = await join_reward_state(acur, user_id)
+    except Exception:
+        pass
+
     return {
         "status": "success",
+        "discord_join_reward": discord_join_reward,
         "credits": user["credits"],
         "can_claim_daily_bonus": can_claim_daily,
         "daily_bonus_streak": daily_bonus_streak,
@@ -6316,6 +6837,12 @@ async def get_generation_model_catalog(user: Optional[dict] = Depends(get_curren
     model_settings = await get_generation_models()
     if not editing_allowed(user):
         model_settings = [m for m in model_settings if m['model_id'] not in IMAGE_EDIT_MODEL_IDS]
+    else:
+        # Editors under evaluation, where this backend was started with them (development only). One shown in the
+        # site editor's place displays its own priority price, or else the site editor's.
+        site_editor = image_edit_site_editor(model_settings)
+        model_settings = [*model_settings, *image_edit_evaluation_settings(
+            site_editor['credit_cost'] if site_editor else 0, site_editor['model_id'] if site_editor else None)]
     supported_base_models = {
         str(model.get("base_model") or "").strip()
         for model in model_settings
@@ -6323,7 +6850,8 @@ async def get_generation_model_catalog(user: Optional[dict] = Depends(get_curren
     }
     return {
         "default_model": get_default_generation_model_id(model_settings),
-        "models": model_settings,
+        # Each model also says how it handles regional prompting (max regions, negatives, layout hints, job types).
+        "models": [{**model, "regional": regional_capabilities(model)} for model in model_settings],
         "supported_lora_base_models": sorted(
             base_model for base_model in supported_base_models if base_model
         ),
@@ -6625,7 +7153,7 @@ async def require_admin(credentials: HTTPAuthorizationCredentials = Depends(secu
                     "user_id": discord_user_id,
                     "role_ids": ADMIN_ROLE_IDS,
                 },
-                headers={"Authorization": "YourSecretToken"},
+                headers=bot_auth_headers(),
             ) as bot_resp:
                 if bot_resp.status == 200:
                     bot_data = await bot_resp.json()
@@ -7704,6 +8232,10 @@ async def admin_upload_manual_lora(
     }
 
 
+# Same prefix as MISSING_PREVIEW_NOTE_PREFIX in lora_downloader_service.py.
+LORA_MISSING_PREVIEW_NOTE_PREFIX = "Needs a preview image"
+
+
 def _process_lora_preview_image(raw_bytes: bytes) -> bytes:
     image = Image.open(io.BytesIO(raw_bytes))
     image = image.convert("RGB")
@@ -7750,6 +8282,17 @@ async def admin_upload_lora_image(
             row = await acur.fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="LoRA not found")
+            # Clear the downloader's "Needs a preview image" note from Download History.
+            await acur.execute(
+                """
+                UPDATE lora_suggestions
+                SET error_message = NULL
+                WHERE status = 'downloaded'
+                  AND error_message LIKE %s
+                  AND version_id = (SELECT version_id FROM lora_metadata WHERE id = %s)
+                """,
+                (f"{LORA_MISSING_PREVIEW_NOTE_PREFIX}%", lora_id),
+            )
             await aconn.commit()
 
     _invalidate_loras_response_cache("admin_upload_lora_image")
@@ -8106,6 +8649,10 @@ class SyncImageRequest(BaseModel):
 
 
 MAX_SYNC_BLOB_BATCH_SIZE = 100
+MAX_HISTORY_BLOB_BYTES = 8 * 1024 * 1024
+MAX_HISTORY_SINGLE_BLOB_BYTES = 16 * 1024 * 1024
+MAX_LEGACY_HISTORY_IMAGES = 64
+CLOUD_IMAGE_LIMIT = 1500
 
 
 class SyncImageBlobsRequest(BaseModel):
@@ -8127,23 +8674,32 @@ class LoraPreferencesSyncRequest(BaseModel):
 
 
 class RegionalPromptPresetRegionItem(BaseModel):
-    id: str
-    prompt: str = ""
-    negative_prompt: str = ""
-    x: float = 0
-    y: float = 0
-    width: float = 0.25
-    height: float = 0.25
-    denoise_strength: float = 1.0
-    feather: int = 2
-    opacity: float = 1.0
-    inherit_base_prompt: bool = False
+    # Version-1 and version-2 region fields; regional_payload.sanitize_preset_region fills defaults and clamps.
+    id: Optional[Any] = None
+    name: Optional[str] = None
+    prompt: Optional[str] = ""
+    negative_prompt: Optional[str] = ""
+    x: Optional[float] = None
+    y: Optional[float] = None
+    width: Optional[float] = None
+    height: Optional[float] = None
+    strength: Optional[float] = None
+    denoise_strength: Optional[float] = None
+    feather: Optional[float] = None
+    opacity: Optional[float] = None
+    inherit_base_prompt: Optional[bool] = None
+    # LoRAs per region: catalog references {id, version_id, name, version, strength}, sanitised and capped.
+    loras: Optional[Any] = None
 
 
 class RegionalPromptPresetItem(BaseModel):
     id: Optional[str] = None
     name: str
     regions: List[RegionalPromptPresetRegionItem]
+    # Optional version-2 preset settings (stored with the regions, no extra column); invalid values are dropped.
+    version: Optional[Any] = None
+    separation: Optional[Any] = None
+    layout_hints: Optional[Any] = None
 
 
 class RegionalPromptPresetsSyncRequest(BaseModel):
@@ -8176,7 +8732,7 @@ async def get_sync_status(user: dict = Depends(require_auth)):
     
     return {
         "images_in_cloud": images_in_cloud,
-        "quota_limit": 1000,
+        "quota_limit": CLOUD_IMAGE_LIMIT,
         "last_sync_time": last_sync_time,
         "synced_uuids": synced_uuids
     }
@@ -8190,6 +8746,8 @@ async def sync_image(request: SyncImageRequest, user: dict = Depends(require_aut
     # Check quota
     async with db_pool.connection() as aconn:
         async with aconn.cursor() as acur:
+            # Serialize uploads for this user so simultaneous requests cannot exceed the limit.
+            await acur.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user_id,))
             await acur.execute(
                 "SELECT COUNT(*) FROM user_synced_images WHERE user_id = %s",
                 (user_id,)
@@ -8204,8 +8762,8 @@ async def sync_image(request: SyncImageRequest, user: dict = Depends(require_aut
             )
             existing = await acur.fetchone()
             
-            if not existing and current_count >= 1000:
-                raise HTTPException(status_code=400, detail="Sync quota exceeded (1000 images max)")
+            if not existing and current_count >= CLOUD_IMAGE_LIMIT:
+                raise HTTPException(status_code=400, detail=f"Sync quota exceeded ({CLOUD_IMAGE_LIMIT} images max)")
             
             # Decode base64 blob
             try:
@@ -8317,6 +8875,32 @@ async def update_image_metadata(
     return {"success": True, "image_uuid": image_uuid}
 
 
+async def _check_history_blob_budget(cursor, user_id: str, image_uuids=None):
+    """Check lengths without materializing blobs. Share-lock pairs with sync_image's user lock."""
+    await cursor.execute("SELECT id FROM users WHERE id = %s FOR SHARE", (user_id,))
+    if image_uuids is None:
+        await cursor.execute("""
+            SELECT COUNT(*), COALESCE(SUM(octet_length(image_blob)), 0)
+            FROM user_synced_images WHERE user_id = %s
+        """, (user_id,))
+    else:
+        await cursor.execute("""
+            SELECT COUNT(*), COALESCE(SUM(octet_length(image_blob)), 0)
+            FROM user_synced_images WHERE user_id = %s AND image_uuid = ANY(%s::varchar[])
+        """, (user_id, image_uuids))
+    count, size = await cursor.fetchone()
+    single = image_uuids is not None and len(image_uuids) == 1
+    byte_limit = MAX_HISTORY_SINGLE_BLOB_BYTES if single else MAX_HISTORY_BLOB_BYTES
+    if size > byte_limit or (image_uuids is None and count > MAX_LEGACY_HISTORY_IMAGES):
+        legacy = image_uuids is None
+        raise HTTPException(413, detail={
+            "code": "history_bulk_download_too_large" if legacy else "history_image_too_large" if single else "history_blob_batch_too_large",
+            "message": "Reload the site to download your complete history in smaller batches. Your favorites have not been changed."
+                if legacy else "Request fewer images at a time." if not single else "This image exceeds the browser download size limit.",
+            "max_blob_bytes": byte_limit,
+        })
+
+
 @app.get("/history/sync/images")
 async def get_synced_images(include_blobs: bool = True, user: dict = Depends(require_auth)):
     """Get all synced images for the user."""
@@ -8325,6 +8909,9 @@ async def get_synced_images(include_blobs: bool = True, user: dict = Depends(req
     async with db_pool.connection() as aconn:
         async with aconn.cursor() as acur:
             if include_blobs:
+                # Old clients still request full libraries. Reject oversized requests
+                # before fetching, base64 encoding, serializing, or gzipping their blobs.
+                await _check_history_blob_budget(acur, user_id)
                 query = """
                 SELECT image_uuid, prompt, prompt_summary, prompt_template, negative_prompt, model,
                        seed, cfg, width, height, aspect_ratio, is_favorite,
@@ -8404,6 +8991,7 @@ async def get_synced_image_blobs(request: SyncImageBlobsRequest, user: dict = De
 
     async with db_connection("history.get_synced_image_blobs") as aconn:
         async with aconn.cursor() as acur:
+            await _check_history_blob_budget(acur, user_id, image_uuids)
             await acur.execute(
                 """
                 SELECT image_uuid, image_blob
@@ -8665,15 +9253,18 @@ async def get_regional_prompt_presets(user: dict = Depends(require_auth)):
             )
             rows = await acur.fetchall()
 
-    return [
-        {
+    presets = []
+    for row in rows:
+        # Older rows are upgraded to the version-2 region fields; preset settings come back at the top level.
+        regions, settings = read_stored_preset(row[2])
+        presets.append({
             "id": str(row[0]),
             "name": row[1],
-            "regions": row[2] if isinstance(row[2], list) else [],
+            "regions": regions,
             "updated_at": row[3].isoformat() if row[3] else None,
-        }
-        for row in rows
-    ]
+            **settings,
+        })
+    return presets
 
 
 @app.post("/regional-presets")
@@ -8687,7 +9278,9 @@ async def sync_regional_prompt_presets(
 
     # Keep payloads bounded.
     incoming_presets = incoming_presets[:100]
-    sanitized_presets: List[dict] = []
+    # Names are unique ignoring case (idx_user_regional_prompt_presets_user_name): the last preset sent with a name
+    # wins, in its own place in the list.
+    presets_by_name: Dict[str, dict] = {}
 
     for preset in incoming_presets:
         if preset is None:
@@ -8698,33 +9291,10 @@ async def sync_regional_prompt_presets(
             continue
         name = name[:120]
 
-        regions = []
-        for region in (preset.regions or [])[:32]:
-            width = min(1.0, max(0.05, float(region.width)))
-            height = min(1.0, max(0.05, float(region.height)))
-            x = min(1.0, max(0.0, float(region.x)))
-            y = min(1.0, max(0.0, float(region.y)))
-            if x + width > 1.0:
-                x = max(0.0, 1.0 - width)
-            if y + height > 1.0:
-                y = max(0.0, 1.0 - height)
-
-            regions.append(
-                {
-                    "id": str(region.id or f"{int(time.time() * 1000)}-{secrets.randbelow(1000)}"),
-                    "prompt": (region.prompt or "").strip(),
-                    "negative_prompt": (region.negative_prompt or "").strip(),
-                    "x": x,
-                    "y": y,
-                    "width": width,
-                    "height": height,
-                    "denoise_strength": min(1.0, max(0.0, float(region.denoise_strength))),
-                    "feather": min(96, max(0, int(region.feather))),
-                    "opacity": min(1.0, max(0.0, float(region.opacity))),
-                    "inherit_base_prompt": bool(region.inherit_base_prompt),
-                }
-            )
-
+        # Same limits as generation (8 regions, 4,000-character prompts, 60-character names, numbers in range),
+        # clamped rather than refused because a sync replaces the whole set.
+        settings = sanitize_preset_settings(preset.version, preset.separation, preset.layout_hints)
+        regions = sanitize_preset_regions([region.model_dump() for region in (preset.regions or [])], settings)
         if len(regions) == 0:
             continue
 
@@ -8735,13 +9305,24 @@ async def sync_regional_prompt_presets(
             except Exception:
                 preset_id = None
 
-        sanitized_presets.append(
-            {
-                "id": preset_id,
-                "name": name,
-                "regions": regions,
-            }
-        )
+        presets_by_name.pop(name.lower(), None)
+        presets_by_name[name.lower()] = {
+            "id": preset_id,
+            "name": name,
+            "regions": regions,
+        }
+
+    sanitized_presets: List[dict] = list(presets_by_name.values())
+    used_ids = set()
+    for preset in sanitized_presets:
+        if preset["id"] in used_ids:
+            preset["id"] = None  # a client id may name one preset only; the database picks a new one
+        elif preset["id"] is not None:
+            used_ids.add(preset["id"])
+
+    # GET lists presets newest first: give each a slightly older timestamp so the list comes back in this order.
+    # Aware local time via astimezone(): production's backend.py does not import datetime.timezone.
+    synced_at = datetime.now().astimezone()
 
     async with db_pool.connection() as aconn:
         async with aconn.cursor() as acur:
@@ -8750,19 +9331,22 @@ async def sync_regional_prompt_presets(
                 (user_id,)
             )
 
-            for preset in sanitized_presets:
+            for position, preset in enumerate(sanitized_presets):
+                stamp = synced_at - timedelta(milliseconds=position)
                 await acur.execute(
                     """
                     INSERT INTO user_regional_prompt_presets
                         (id, user_id, name, regions, created_at, updated_at)
                     VALUES
-                        (COALESCE(%s, gen_random_uuid()), %s, %s, %s::jsonb, NOW(), NOW())
+                        (COALESCE(%s, gen_random_uuid()), %s, %s, %s::jsonb, %s::timestamptz, %s::timestamptz)
                     """,
                     (
                         preset["id"],
                         user_id,
                         preset["name"],
                         json.dumps(preset["regions"]),
+                        stamp,
+                        stamp,
                     ),
                 )
 
@@ -8878,6 +9462,14 @@ async def get_ring_leaderboard(current_user: Optional[dict] = Depends(get_curren
 # backend readable. It still shares this process's authentication, DB pool, HTTP
 # session, and Web Push setup.
 register_character_routes(app, pool_getter=lambda: db_pool, require_auth_dep=require_auth)
+register_history_diagnostic_routes(
+    app, db_connection=lambda label: db_connection(label),
+    require_auth_dep=require_auth, require_admin_dep=require_admin,
+)
+register_push_preference_routes(app, db_connection=lambda label: db_connection(label))
+register_announcement_routes(
+    app, db_connection=lambda label: db_connection(label), require_admin_dep=require_admin, site_url=PUBLIC_SITE_URL,
+    get_current_user_dep=get_current_user)
 
 register_video_routes(
     app,
@@ -8896,4 +9488,3 @@ register_video_routes(
         or hashlib.sha256(DSN.encode("utf-8")).hexdigest()
     ),
 )
-
