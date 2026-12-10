@@ -1,0 +1,17 @@
+{
+  "services": {
+    "lora-downloader": {
+      "command": [
+        "D:\\mobians_front_backend\\mobiansBackend\\venv\\Scripts\\python.exe",
+        "-u",
+        "D:\\mobians_front_backend\\mobiansBackend\\lora_downloader_service.py"
+      ],
+      "working_directory": "D:\\mobians_front_backend\\mobiansBackend",
+      "environment": {
+        "VIRTUAL_ENV": "D:\\mobians_front_backend\\mobiansBackend\\venv",
+        "PYTHONUTF8": "1"
+      },
+      "log_directory": "D:\\mobians_front_backend\\mobiansBackend\\ops\\lora-downloader\\logs"
+    }
+  }
+}
