@@ -1,0 +1,628 @@
+{
+  "92": {
+    "inputs": {
+      "filename_prefix": "video/MiniMax_H3",
+      "format": "auto",
+      "format.codec": "auto",
+      "codec": "auto",
+      "video": [
+        "130",
+        0
+      ]
+    },
+    "class_type": "SaveVideo",
+    "_meta": {
+      "title": "Save Video"
+    }
+  },
+  "115": {
+    "inputs": {
+      "aspect_ratio": "16:9 (Widescreen)",
+      "megapixels": 0.4,
+      "multiple": 32
+    },
+    "class_type": "ResolutionSelector",
+    "_meta": {
+      "title": "Resolution Selector (Size)"
+    }
+  },
+  "119": {
+    "inputs": {
+      "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Load VAE"
+    }
+  },
+  "120": {
+    "inputs": {
+      "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Load VAE"
+    }
+  },
+  "121": {
+    "inputs": {
+      "samples": [
+        "125",
+        0
+      ],
+      "vae": [
+        "120",
+        0
+      ]
+    },
+    "class_type": "VAEDecodeAudio",
+    "_meta": {
+      "title": "VAE Decode Audio"
+    }
+  },
+  "122": {
+    "inputs": {
+      "samples": [
+        "125",
+        0
+      ],
+      "vae": [
+        "119",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE Decode"
+    }
+  },
+  "123": {
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "class_type": "KSamplerSelect",
+    "_meta": {
+      "title": "KSamplerSelect"
+    }
+  },
+  "124": {
+    "inputs": {
+      "scheduler": "beta",
+      "steps": 8,
+      "denoise": 1,
+      "model": [
+        "127",
+        0
+      ]
+    },
+    "class_type": "BasicScheduler",
+    "_meta": {
+      "title": "BasicScheduler"
+    }
+  },
+  "125": {
+    "inputs": {
+      "noise": [
+        "129",
+        0
+      ],
+      "guider": [
+        "126",
+        0
+      ],
+      "sampler": [
+        "123",
+        0
+      ],
+      "sigmas": [
+        "124",
+        0
+      ],
+      "latent_image": [
+        "167",
+        0
+      ]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "SamplerCustomAdvanced"
+    }
+  },
+  "126": {
+    "inputs": {
+      "model": [
+        "160",
+        0
+      ],
+      "conditioning": [
+        "166",
+        0
+      ]
+    },
+    "class_type": "BasicGuider",
+    "_meta": {
+      "title": "Basic Guider"
+    }
+  },
+  "127": {
+    "inputs": {
+      "unet_name": "minimax_h3_hybrid_fl2va_ref2va_b30-49-int8.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "Shared Hybrid FL2V / REF2V Model"
+    }
+  },
+  "128": {
+    "inputs": {
+      "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "Load CLIP"
+    }
+  },
+  "129": {
+    "inputs": {
+      "noise_seed": 42
+    },
+    "class_type": "RandomNoise",
+    "_meta": {
+      "title": "RandomNoise"
+    }
+  },
+  "130": {
+    "inputs": {
+      "fps": 24,
+      "bit_depth": 8,
+      "color_space": "sRGB",
+      "images": [
+        "122",
+        0
+      ],
+      "audio": [
+        "121",
+        0
+      ]
+    },
+    "class_type": "CreateVideo",
+    "_meta": {
+      "title": "Create Video"
+    }
+  },
+  "131": {
+    "inputs": {
+      "expression": "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17",
+      "values.a": [
+        "132",
+        0
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "Math Expression"
+    }
+  },
+  "132": {
+    "inputs": {
+      "value": 10
+    },
+    "class_type": "PrimitiveFloat",
+    "_meta": {
+      "title": "Float (Duration)"
+    }
+  },
+  "136": {
+    "inputs": {
+      "prompt": [
+        "138",
+        0
+      ],
+      "width": [
+        "115",
+        0
+      ],
+      "height": [
+        "115",
+        1
+      ],
+      "length": [
+        "131",
+        1
+      ],
+      "ref_image_size": "match",
+      "clip": [
+        "128",
+        0
+      ],
+      "vae": [
+        "119",
+        0
+      ],
+      "audio_vae": [
+        "120",
+        0
+      ],
+      "ref_images.ref_image_0": [
+        "137",
+        0
+      ],
+      "ref_images.ref_image_1": [
+        "139",
+        0
+      ],
+      "ref_images.ref_image_2": [
+        "141",
+        0
+      ],
+      "ref_images.ref_image_3": [
+        "147",
+        0
+      ],
+      "ref_images.ref_image_4": [
+        "152",
+        0
+      ],
+      "ref_images.ref_image_5": [
+        "153",
+        0
+      ],
+      "ref_images.ref_image_6": [
+        "154",
+        0
+      ],
+      "ref_images.ref_image_7": [
+        "155",
+        0
+      ],
+      "ref_images.ref_image_8": [
+        "156",
+        0
+      ],
+      "ref_videos.ref_video_0": [
+        "149",
+        0
+      ],
+      "ref_videos.ref_video_1": [
+        "151",
+        0
+      ],
+      "ref_videos.ref_video_2": [
+        "157",
+        0
+      ],
+      "ref_video_audios.ref_video_audio_0": [
+        "149",
+        1
+      ],
+      "ref_video_audios.ref_video_audio_1": [
+        "151",
+        1
+      ],
+      "ref_video_audios.ref_video_audio_2": [
+        "157",
+        1
+      ]
+    },
+    "class_type": "MiniMaxH3ReferenceToVideo",
+    "_meta": {
+      "title": "REF2V - Reference Conditioning"
+    }
+  },
+  "137": {
+    "inputs": {
+      "image": "1Si9h7LseWsLTCplyM_51.jpeg"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "REF2V - Image 1"
+    }
+  },
+  "138": {
+    "inputs": {
+      "value": "subject_definitions:\n<Subject 1> is the rainy cyberpunk city intersection in the first reference image, featuring towering skyscrapers, a giant flickering holographic billboard with a blue-purple female silhouette, neon purple and orange signage, wet reflective asphalt, drifting fog, and distant car light trails.\n<Subject 2> is the dark-cloak female hunter in the second reference image, an East Asian woman with long wet black hair, a black tight leather combat bodysuit, a tattered floor-length black cloak, black gloves, and a reverse-grip silver short blade, with a cold assassin-like demeanor.\n<Subject 3> is the fox-mask tech female hunter in the third reference image, an East Asian woman with short black hair, a white fox mask with red inner ears and brown whisker markings, a black leather trench coat embedded with glowing cyan neon circuit lines, a waist-mounted glowing data device, black thigh-high boots, and a blue energy dagger crackling with electric arcs.\n\nsummary:\n[reference generation] The target video is a 10-second cinematic action sequence in which <Subject 2> and <Subject 3> duel in <Subject 1>, a rainy neon cyberpunk intersection. The sequence opens with a tense standoff, escalates into fast close-quarters blade combat, builds to a slow-motion energy surge, and culminates in a powerful mid-air blade clash. All three reference subjects guide character identity, wardrobe, and environment throughout the sequence.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2], [Shot 3], [Shot 4], [Shot 5]): fully_preserved - the rainy intersection, holographic billboard, neon lighting, wet pavement, fog, and skyscraper skyline are retained across all shots.\n<Subject 2> (appears in [Shot 1], [Shot 2], [Shot 3], [Shot 4], [Shot 5]): fully_preserved - the long black hair, black leather bodysuit, tattered cloak, silver short blade, and cold assassin demeanor are retained in every shot.\n<Subject 3> (appears in [Shot 1], [Shot 2], [Shot 3], [Shot 4], [Shot 5]): fully_preserved - the short black hair, white fox mask, cyan-neon trench coat, blue energy dagger, and cybernetic aesthetic are retained in every shot.\n\ndetailed_description:\nThe target video uses a cinematic ultra-realistic style with 8K detail, Blade Runner 2049 color grading, volumetric light, anamorphic lens flare, shallow depth of field, and high dynamic range. Heavy rain and wet surfaces create constant specular highlights.\n[Shot 1] The camera begins on a rain-soaked puddle reflecting two silhouettes and neon signs; a raindrop shatters the reflection. The camera tilts up slowly to a wide establishing shot of <Subject 1>, the rainy cyberpunk intersection. <Subject 2>, the long-haired dark-cloak hunter, crouches low in a predatory stance five meters from <Subject 3>, the fox-mask tech hunter who stands upright with her blue energy dagger pointed forward. The giant holographic billboard behind them flickers with scan-line glitches. A distant thunder flash briefly illuminates the entire street. Rain falls in visible streaks, and fog drifts across the wet road.\n[Shot 2] At 00:02.000, the shot cuts to a fast tracking shot as <Subject 2> explodes forward, kicking up a massive water splash, her black cloak unfurling like dark wings. She closes the distance and slashes her silver blade upward diagonally, carving through the rain. <Subject 3> sidesteps sharply and brings her energy dagger up to block. The blades collide in a blinding blue-white electric burst, the shockwave sending ring-shaped mist and droplets outward. The camera rapidly orbits 360 degrees around the clash at chest height, motion blur streaking the weapons and rain.\n[Shot 3] At 00:04.000, the shot cuts to handheld close-quarters coverage. <Subject 2> unleashes a rapid triple thrust with the silver blade, three precise lethal streaks cutting through the rain. <Subject 3> parries each blow, every impact generating blue electric arcs; the neon circuits on her trench coat flicker on contact. <Subject 3> delivers a sharp side kick to <Subject 2>'s ribs; <Subject 2> blocks with her forearm and slides half a step back on the wet ground, leaving water trails. <Subject 2> spins under her cloak and launches a roundhouse kick; <Subject 3> leans back to dodge. The camera shakes subtly, and raindrops hit the lens creating soft blur.\n[Shot 4] At 00:06.000, the shot cuts to a low Dutch angle in slow motion. <Subject 3> slams her energy dagger into the ground; a cyan shockwave ripples across the cracked pavement, blasting <Subject 2> airborne. <Subject 2> twists mid-air, cloak fully spread, rain droplets suspended around her, long hair flowing upward as she raises the silver blade overhead. <Subject 3> pulls the dagger free, its blue glow doubling in length, and looks up at her airborne opponent, rain streaming down the white fox mask. Purple and cyan rim light outlines both figures against the towering skyscrapers.\n[Shot 5] At 00:08.000, the shot cuts and rapidly pulls back. <Subject 2> dives down from the air with full body weight, blade overhead, cloak cascading like a black waterfall. <Subject 3> grips the energy dagger with both hands and raises it to meet the strike. The blades collide mid-air in an enormous blue-white energy explosion, a shockwave expanding outward, rain vaporizing into steam, puddles erupting into a circular water wall. The camera pulls all the way back to a full wide shot of the intersection; the explosion glows like a newborn star, building windows hum, and the holographic billboard suffers severe static distortion. The final frame freezes on the moment of impact, both warriors locked blade-to-blade, rain suspended, neon refracting through droplets.\n\noverall_soundscape:\nHeavy relentless rainfall continues throughout, with individual splashes on wet asphalt and leather. Distant low-frequency thunder rumbles under the opening. Metallic blade-clash impacts carry a sharp high-frequency ring followed by electric crackling and zapping from the energy dagger. Water splashes and footstep impacts deliver heavy low-end thuds. Cloak and fabric whoosh during spins and dashes. Faint distant city ambience includes traffic hum, neon sign electrical buzz, and echoing drips. The final energy explosion delivers a deep bass boom with high-pitched electric discharge and rushing steam.\n\nnon_diegetic_music:\nAn intense cinematic orchestral score with dark synth undertones. Slow-building atmospheric drones and low sustained strings open the standoff, then aggressive taiko-style percussion and industrial synth stabs drive the combat. The slow-motion power surge shifts to a soaring tense string crescendo, and the final clash hits with a massive orchestral impact followed by decaying reverb and near-silence. Tempo accelerates from 80 BPM to 140 BPM across the sequence."
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "REF2V - Prompt"
+    }
+  },
+  "139": {
+    "inputs": {
+      "image": "ZQvb83Xgc71sNPPGFU1xM.jpeg"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "REF2V - Image 2"
+    }
+  },
+  "141": {
+    "inputs": {
+      "image": "zTuKdh_RMbEsyu9EK5FV0.jpeg"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "REF2V - Image 3"
+    }
+  },
+  "142": {
+    "inputs": {
+      "shift_video": 12,
+      "shift_audio": 3,
+      "model": [
+        "143",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3SigmaShift",
+    "_meta": {
+      "title": "ModelSamplingMiniMaxH3"
+    }
+  },
+  "143": {
+    "inputs": {
+      "lora_name": "minimax_h3_turbo_v4_step600_ema_pruned_comfyui.safetensors",
+      "strength_model": 1,
+      "model": [
+        "127",
+        0
+      ]
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "Load LoRA"
+    }
+  },
+  "147": {
+    "inputs": {
+      "image": "zTuKdh_RMbEsyu9EK5FV0.jpeg"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "REF2V - Image 4"
+    }
+  },
+  "148": {
+    "inputs": {
+      "file": "MiniMax_H3_00349_.mp4",
+      "video-preview": ""
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "REF2V - Video 1"
+    }
+  },
+  "149": {
+    "inputs": {
+      "video": [
+        "148",
+        0
+      ]
+    },
+    "class_type": "GetVideoComponents",
+    "_meta": {
+      "title": "Get Video Components"
+    }
+  },
+  "150": {
+    "inputs": {
+      "file": "MiniMax_H3_00349_.mp4",
+      "video-preview": ""
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "REF2V - Video 2"
+    }
+  },
+  "151": {
+    "inputs": {
+      "video": [
+        "150",
+        0
+      ]
+    },
+    "class_type": "GetVideoComponents",
+    "_meta": {
+      "title": "Get Video Components"
+    }
+  },
+  "152": {
+    "inputs": {
+      "image": "zTuKdh_RMbEsyu9EK5FV0.jpeg"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "REF2V - Image 5"
+    }
+  },
+  "153": {
+    "inputs": {
+      "image": "zTuKdh_RMbEsyu9EK5FV0.jpeg"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "REF2V - Image 6"
+    }
+  },
+  "154": {
+    "inputs": {
+      "image": "zTuKdh_RMbEsyu9EK5FV0.jpeg"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "REF2V - Image 7"
+    }
+  },
+  "155": {
+    "inputs": {
+      "image": "zTuKdh_RMbEsyu9EK5FV0.jpeg"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "REF2V - Image 8"
+    }
+  },
+  "156": {
+    "inputs": {
+      "image": "zTuKdh_RMbEsyu9EK5FV0.jpeg"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "REF2V - Image 9"
+    }
+  },
+  "157": {
+    "inputs": {
+      "video": [
+        "158",
+        0
+      ]
+    },
+    "class_type": "GetVideoComponents",
+    "_meta": {
+      "title": "Get Video Components"
+    }
+  },
+  "158": {
+    "inputs": {
+      "file": "MiniMax_H3_00349_.mp4",
+      "video-preview": ""
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "REF2V - Video 3"
+    }
+  },
+  "160": {
+    "inputs": {
+      "attention": "comfy kitchen attention",
+      "model": [
+        "142",
+        0
+      ]
+    },
+    "class_type": "ModelAttentionBackend",
+    "_meta": {
+      "title": "ModelAttentionBackend"
+    }
+  },
+  "161": {
+    "inputs": {
+      "value": false
+    },
+    "class_type": "PrimitiveBoolean",
+    "_meta": {
+      "title": "MODE: false = REF2V | true = FL2V"
+    }
+  },
+  "162": {
+    "inputs": {
+      "image": "1Si9h7LseWsLTCplyM_51.jpeg"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "FL2V - First Frame"
+    }
+  },
+  "163": {
+    "inputs": {
+      "image": "zTuKdh_RMbEsyu9EK5FV0.jpeg"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "FL2V - Last Frame (disconnect last_frame for I2V)"
+    }
+  },
+  "164": {
+    "inputs": {
+      "clip": [
+        "128",
+        0
+      ],
+      "vae": [
+        "119",
+        0
+      ],
+      "prompt": [
+        "165",
+        0
+      ],
+      "width": [
+        "115",
+        0
+      ],
+      "height": [
+        "115",
+        1
+      ],
+      "length": [
+        "131",
+        1
+      ],
+      "first_frame": [
+        "162",
+        0
+      ],
+      "last_frame": [
+        "163",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3ImageToVideo",
+    "_meta": {
+      "title": "FL2V - First / Last Frame Conditioning"
+    }
+  },
+  "165": {
+    "inputs": {
+      "value": "A cinematic continuous shot smoothly transitions from the first frame to the last frame. Natural movement, consistent lighting, and steady camera motion. Audio: subtle ambience matching the scene."
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "FL2V - Prompt"
+    }
+  },
+  "166": {
+    "inputs": {
+      "switch": [
+        "161",
+        0
+      ],
+      "on_false": [
+        "136",
+        0
+      ],
+      "on_true": [
+        "164",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "Select Conditioning (linked to MODE)"
+    }
+  },
+  "167": {
+    "inputs": {
+      "switch": [
+        "161",
+        0
+      ],
+      "on_false": [
+        "136",
+        1
+      ],
+      "on_true": [
+        "164",
+        1
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "Select AV Latent (linked to MODE)"
+    }
+  }
+}
