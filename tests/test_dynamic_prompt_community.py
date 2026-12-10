@@ -209,7 +209,7 @@ class CommunityDynamicPromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             _custom_category_namespace_slug(
                 {
-                    "user_id": "bffde430-c3d5-4f9f-9560-0b1049c9e143",
+                    "user_id": "0a1b2c3d-0000-4000-8000-000000000001",
                     "username": "sonic.fan@gmail.com",
                     "display_name": "Sonic Fan!!!",
                 }
@@ -217,61 +217,61 @@ class CommunityDynamicPromptTests(unittest.IsolatedAsyncioTestCase):
             "sonicfan",
         )
         self.assertEqual(
-            _custom_category_token("bffde430-c3d5-4f9f-9560-0b1049c9e143", "Mood Ideas!", "sonicfan"),
+            _custom_category_token("0a1b2c3d-0000-4000-8000-000000000001", "Mood Ideas!", "sonicfan"),
             "_sonicfan/mood-ideas_",
         )
         self.assertEqual(
-            _custom_category_token("bffde430-c3d5-4f9f-9560-0b1049c9e143"),
-            "_custom/bffde430-c3d5-4f9f-9560-0b1049c9e143_",
+            _custom_category_token("0a1b2c3d-0000-4000-8000-000000000001"),
+            "_custom/0a1b2c3d-0000-4000-8000-000000000001_",
         )
 
     def test_reserved_custom_namespace_uses_user_id_fallback(self):
         self.assertEqual(
             _custom_category_namespace_slug(
                 {
-                    "user_id": "bffde430-c3d5-4f9f-9560-0b1049c9e143",
+                    "user_id": "0a1b2c3d-0000-4000-8000-000000000001",
                     "username": "custom",
                 }
             ),
-            "user-bffde430",
+            "user-0a1b2c3d",
         )
 
     def test_email_username_uses_local_part_namespace(self):
         self.assertEqual(
             _custom_category_namespace_slug(
                 {
-                    "user_id": "bffde430-c3d5-4f9f-9560-0b1049c9e143",
-                    "username": "hussamadem8@gmail.com",
+                    "user_id": "0a1b2c3d-0000-4000-8000-000000000001",
+                    "username": "samplefan8@example.com",
                     "email": "private@example.com",
                     "display_name": "private@example.com",
                 }
             ),
-            "hussamadem8",
+            "samplefan8",
         )
 
     async def test_display_name_conflict_falls_back_to_username_namespace(self):
         namespace = await _custom_category_namespace_for_user(
-            FakeNamespaceCursor(conflicting_namespaces={"hussamadem"}),
+            FakeNamespaceCursor(conflicting_namespaces={"samplefan"}),
             {
-                "user_id": "bffde430-c3d5-4f9f-9560-0b1049c9e143",
-                "display_name": "Hussam Adem",
-                "username": "hussamadem8@gmail.com",
+                "user_id": "0a1b2c3d-0000-4000-8000-000000000001",
+                "display_name": "Sample Fan",
+                "username": "samplefan8@example.com",
             },
         )
 
-        self.assertEqual(namespace, "hussamadem8")
+        self.assertEqual(namespace, "samplefan8")
 
     async def test_display_and_username_conflicts_fall_back_to_user_id_namespace(self):
         namespace = await _custom_category_namespace_for_user(
-            FakeNamespaceCursor(conflicting_namespaces={"hussamadem", "hussamadem8"}),
+            FakeNamespaceCursor(conflicting_namespaces={"samplefan", "samplefan8"}),
             {
-                "user_id": "bffde430-c3d5-4f9f-9560-0b1049c9e143",
-                "display_name": "Hussam Adem",
-                "username": "hussamadem8@gmail.com",
+                "user_id": "0a1b2c3d-0000-4000-8000-000000000001",
+                "display_name": "Sample Fan",
+                "username": "samplefan8@example.com",
             },
         )
 
-        self.assertEqual(namespace, "user-bffde430")
+        self.assertEqual(namespace, "user-0a1b2c3d")
 
     def test_allowed_wildcards_ignore_custom_category_aliases(self):
         allowed = _allowed_dynamic_prompt_wildcard_ids(
@@ -280,7 +280,7 @@ class CommunityDynamicPromptTests(unittest.IsolatedAsyncioTestCase):
                     "categories": [
                         {
                             "id": "sonicfan/mood-ideas",
-                            "aliases": ["custom/bffde430-c3d5-4f9f-9560-0b1049c9e143"],
+                            "aliases": ["custom/0a1b2c3d-0000-4000-8000-000000000001"],
                         }
                     ]
                 }
@@ -288,7 +288,7 @@ class CommunityDynamicPromptTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertIn("sonicfan/mood-ideas", allowed)
-        self.assertNotIn("custom/bffde430-c3d5-4f9f-9560-0b1049c9e143", allowed)
+        self.assertNotIn("custom/0a1b2c3d-0000-4000-8000-000000000001", allowed)
 
     def test_validates_custom_category_payload(self):
         result = _validate_custom_dynamic_prompt_category(
@@ -306,11 +306,11 @@ class CommunityDynamicPromptTests(unittest.IsolatedAsyncioTestCase):
         token = await _resolve_updated_custom_category_token(
             FakeNamespaceCursor(existing_token="_metal/quality-tags_"),
             {
-                "user_id": "bffde430-c3d5-4f9f-9560-0b1049c9e143",
+                "user_id": "0a1b2c3d-0000-4000-8000-000000000001",
                 "display_name": "Metal",
                 "username": "metal@example.com",
             },
-            "bffde430-c3d5-4f9f-9560-0b1049c9e143",
+            "0a1b2c3d-0000-4000-8000-000000000001",
             "Quality",
             "_metal/quality-tags_",
         )
@@ -321,11 +321,11 @@ class CommunityDynamicPromptTests(unittest.IsolatedAsyncioTestCase):
         token = await _resolve_updated_custom_category_token(
             FakeNamespaceCursor(existing_token="_metal/quality-tags_"),
             {
-                "user_id": "bffde430-c3d5-4f9f-9560-0b1049c9e143",
+                "user_id": "0a1b2c3d-0000-4000-8000-000000000001",
                 "display_name": "Metal",
                 "username": "metal@example.com",
             },
-            "bffde430-c3d5-4f9f-9560-0b1049c9e143",
+            "0a1b2c3d-0000-4000-8000-000000000001",
             "Quality Tags",
             "_metal/quality-tags_",
         )
